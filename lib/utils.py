@@ -206,7 +206,7 @@ def evaluate_client_model(model, val_loader, loss_func, scaler, device, forward_
     test_loss /= max(len(val_loader), 1)
     final_mae = (test_mae / max(total_elements, 1)) * scaler.metrics_coef
     final_rmse = math.sqrt(test_rmse / max(total_elements, 1)) * scaler.metrics_coef
-    final_mape = (test_mape / total_mask_elements) if total_mask_elements > 0 else 0.0
+    final_mape = (test_mape / total_mask_elements) * 100.0 if total_mask_elements > 0 else 0.0
 
     return test_loss, final_mae, final_rmse, final_mape
 

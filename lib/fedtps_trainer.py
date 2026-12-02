@@ -231,13 +231,13 @@ def train_fedtps_task(ctx, args, get_setting_fn):
                 print(f"   ---> [验证集] Client {ctx.rank} Epoch {epoch} | Val MAE (Norm): {norm_val_mae:.4f} | Val RMSE (Norm): {norm_val_rmse:.4f}")
 
                 # 根据归一化的 Val MAE 保存最优模型权重
-                if norm_val_mae < best_norm_mae:
+                
+                # 早停裁判
+                is_best, should_stop = stopper.check_and_sync(norm_val_mae)
+                if is_best:
                     best_norm_mae = norm_val_mae
                     best_epoch = epoch
                     best_model_wts = copy.deepcopy(model.state_dict())
-                
-                # 早停裁判
-                should_stop = bool(stopper.check_and_sync(norm_val_mae))
                 ctx.arbiter.put(f"fedtps_stop_{epoch}", should_stop)
                 if should_stop:
                     print(f"Rank {ctx.rank}: 🛑 收到全局早停信号，抛出中断异常！")

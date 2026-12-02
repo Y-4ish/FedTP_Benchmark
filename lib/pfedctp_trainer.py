@@ -140,17 +140,14 @@ def train_pfedctp(ctx, args, get_setting_fn):
     # =========================================================
     # Stage 1: 联邦共享阶段
     # =========================================================
-    last_global_shared = None 
+    last_global_shared = None
+    if not ctx.is_on_arbiter:
+        last_global_shared = _unwrap_ctx_payload(ctx.arbiter.get("pfedctp_global_shared_0"))
+        _adaptive_interpolate_shared(model.shareModel, last_global_shared)
 
     try:
         for epoch in range(args.epochs):
             if not ctx.is_on_arbiter:
-                global_shared_data = ctx.arbiter.get(f"pfedctp_global_shared_{epoch}")
-                global_shared_data = _unwrap_ctx_payload(global_shared_data)
-                last_global_shared = global_shared_data 
-
-                _adaptive_interpolate_shared(model.shareModel, global_shared_data)
-
                 # 训练
                 model.train()
                 total_loss = 0.0
@@ -177,6 +174,12 @@ def train_pfedctp(ctx, args, get_setting_fn):
 
                 avg_loss_norm = total_loss / max(1, actual_steps)
                 
+                local_shared_weights = _clone_state_dict(model.shareModel.state_dict())
+                ctx.arbiter.put(f"pfedctp_shared_{epoch}", local_shared_weights)
+                last_global_shared = _unwrap_ctx_payload(
+                    ctx.arbiter.get(f"pfedctp_global_shared_{epoch + 1}")
+                )
+                _adaptive_interpolate_shared(model.shareModel, last_global_shared)
                 # 验证：精准记录耗时
                 model.eval()
                 val_start_t = time.time() # 【新增】计时开始
@@ -194,29 +197,18 @@ def train_pfedctp(ctx, args, get_setting_fn):
                 
                 print(f"Client {ctx.rank} Stage-1 Epoch {epoch} | Train Loss(Norm): {avg_loss_norm:.4f} | Val MAE(Norm): {avg_val_mae_norm:.4f}")
 
-                if avg_val_mae_norm < best_norm_mae:
+                actual_stage1_epochs = epoch + 1
+                is_best, should_stop = stopper.check_and_sync(float(avg_val_mae_norm))
+                if is_best:
                     best_norm_mae = avg_val_mae_norm
                     best_epoch = epoch
                     best_model_wts = _clone_state_dict(model.state_dict())
-
-                should_stop = bool(stopper.check_and_sync(float(avg_val_mae_norm)))
                 ctx.arbiter.put(f"pfedctp_stop_{epoch}", should_stop)
                 if should_stop:
-                    print(f"Rank {ctx.rank}: 🛑 收到全局早停信号，在第 {epoch} 轮斩断循环！")
+                    print(f"Rank {ctx.rank}: 🛑 收到全局早停信号，在第 {actual_stage1_epochs} 轮结束。")
                     raise EarlyStopSignal("Stage-1 联邦早停")
 
-                local_shared_weights = _clone_state_dict(model.shareModel.state_dict())
-                ctx.arbiter.put(f"pfedctp_shared_{epoch}", local_shared_weights)
-                actual_stage1_epochs = epoch + 1
-
             else:
-                stop_guest = bool(ctx.guest.get(f"pfedctp_stop_{epoch}"))
-                stop_hosts = ctx.hosts.get(f"pfedctp_stop_{epoch}")
-                if not isinstance(stop_hosts, list):
-                    stop_hosts = [stop_hosts]
-                if stop_guest or any(bool(value) for value in stop_hosts):
-                    print(f"[pFedCTP] Stage-1 early stop at round {epoch + 1}", flush=True)
-                    break
                 w_guest = ctx.guest.get(f"pfedctp_shared_{epoch}")
                 w_hosts = ctx.hosts.get(f"pfedctp_shared_{epoch}")
                 if not isinstance(w_hosts, list): w_hosts = [w_hosts]
@@ -224,6 +216,13 @@ def train_pfedctp(ctx, args, get_setting_fn):
                 global_shared_weights = _average_state_dicts(all_weights)
                 ctx.guest.put(f"pfedctp_global_shared_{epoch + 1}", global_shared_weights)
                 ctx.hosts.put(f"pfedctp_global_shared_{epoch + 1}", [global_shared_weights] * len(w_hosts))
+                stop_guest = bool(ctx.guest.get(f"pfedctp_stop_{epoch}"))
+                stop_hosts = ctx.hosts.get(f"pfedctp_stop_{epoch}")
+                if not isinstance(stop_hosts, list):
+                    stop_hosts = [stop_hosts]
+                if stop_guest or any(bool(value) for value in stop_hosts):
+                    print(f"[pFedCTP] Stage-1 early stop at round {epoch + 1}", flush=True)
+                    break
 
     except EarlyStopSignal:
         if not ctx.is_on_arbiter:
@@ -236,13 +235,10 @@ def train_pfedctp(ctx, args, get_setting_fn):
         run_finetune = is_target_client or bool(getattr(args, "finetune_all", False))
 
         if run_finetune:
-            # The server publishes round R+1 after aggregating the final
-            # uploads; fine-tuning must start from that final global module.
-            last_global_shared = _unwrap_ctx_payload(
-                ctx.arbiter.get(f"pfedctp_global_shared_{actual_stage1_epochs}")
-            )
-            if last_global_shared is not None:
-                _adaptive_interpolate_shared(model.shareModel, last_global_shared)
+            if best_model_wts is None:
+                raise RuntimeError("pFedCTP did not select a federated checkpoint")
+            model.load_state_dict(best_model_wts)
+            print(f"[pFedCTP] rank={ctx.rank} fine-tuning from federated round {best_epoch + 1}", flush=True)
 
             print(f"Client {ctx.rank}: 进入 Stage-2 单兵微调阶段.")
             best_norm_mae = float("inf")
@@ -278,7 +274,6 @@ def train_pfedctp(ctx, args, get_setting_fn):
                 
                 if avg_val_mae_norm < best_norm_mae:
                     best_norm_mae = avg_val_mae_norm
-                    best_epoch = actual_stage1_epochs + ft_epoch
                     best_model_wts = _clone_state_dict(model.state_dict())
                     
                 actual_stage2_epochs = ft_epoch + 1
@@ -349,7 +344,7 @@ def train_pfedctp(ctx, args, get_setting_fn):
             eff_test_time,
             comm_params_per_round,
             actual_stage1_epochs,
-            total_actual_epochs,
+            actual_stage2_epochs,
             eff_flops,
             run_finetune,
             int(target_rank),

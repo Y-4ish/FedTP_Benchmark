@@ -227,7 +227,7 @@ def _loader_metrics(model, loader, scaler, device):
             mask = y_real > 0.5
             valid = int(mask.sum())
             if valid > 0:
-                total_mape += float((abs(diff[mask]) / y_real[mask]).sum())
+                total_mape += float((abs(diff[mask]) / y_real[mask]).sum() * 100.0)
                 total_mape_elements += valid
 
     mae = total_abs / max(total_elements, 1)
@@ -507,6 +507,10 @@ def train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None):
     if not ctx.is_on_arbiter and setting is None:
         raise RuntimeError("FedmSSA client requires a setting from get_setting().")
 
+    # The basis updates and prediction updates share one communication budget.
+    planned_basis_rounds = min(max(int(getattr(args, "fedmssa_impute_rounds", 20)), 1), args.epochs - 1)
+    planned_prediction_rounds = args.epochs - planned_basis_rounds
+
     def _collect_client_payloads(tag):
         guest_payload = ctx.guest.get(tag)
         host_payloads = ctx.hosts.get(tag)
@@ -553,7 +557,7 @@ def train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None):
 
         last_phase1_metrics = None
         phase1_clip = None
-        for round_idx in range(max(int(getattr(args, "fedmssa_impute_rounds", 20)), 1)):
+        for round_idx in range(planned_basis_rounds):
             if args.protection == "dp" and phase1_clip is None:
                 phase1_clip = _server_dp_clip("fedmssa_dp_phase1_delta")
             phase1_tag = (
@@ -595,6 +599,7 @@ def train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None):
 
         best_global_state = None
         best_val_mae = float("inf")
+        best_round = -1
         patience_count = 0
         should_stop = False
         actual_rounds = 0
@@ -608,7 +613,7 @@ def train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None):
 
         # Phase 1 also exchanges a global basis, so it counts toward the
         # benchmark's 1000-round communication budget.
-        phase2_rounds = max(int(args.epochs) - max(int(getattr(args, "fedmssa_impute_rounds", 20)), 1), 0)
+        phase2_rounds = planned_prediction_rounds
         for round_idx in range(phase2_rounds):
             if args.protection == "dp" and phase2_clip is None:
                 phase2_clip = _server_dp_clip("fedmssa_dp_phase2_delta")
@@ -624,14 +629,17 @@ def train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None):
             sample_weights = [int(payload["data_size"]) for payload in round_payloads]
             global_state = _aggregate_state_dicts(state_dicts, sample_weights)
 
-            total_abs = sum(float(payload["val_abs_error_sum"]) for payload in round_payloads)
-            total_elements = sum(int(payload["val_elements"]) for payload in round_payloads)
+            _broadcast_to_clients(f"fedmssa_phase2_weights_{round_idx}", [global_state] * args.num_clients)
+            validation = _collect_client_payloads(f"fedmssa_phase2_val_{round_idx}")
+            total_abs = sum(float(item["val_abs_error_sum"]) for item in validation)
+            total_elements = sum(int(item["val_elements"]) for item in validation)
             global_val_mae = total_abs / max(total_elements, 1)
             actual_rounds = round_idx + 1
 
             if global_val_mae < best_val_mae - float(getattr(args, "fedmssa_min_delta", 0.0)):
                 best_val_mae = global_val_mae
                 best_global_state = copy.deepcopy(global_state)
+                best_round = planned_basis_rounds + round_idx
                 patience_count = 0
             else:
                 patience_count += 1
@@ -639,7 +647,6 @@ def train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None):
                     should_stop = True
 
             response_payload = {
-                "weights": global_state,
                 "should_stop": should_stop,
                 "global_val_mae": global_val_mae,
                 "best_val_mae": best_val_mae,
@@ -666,8 +673,9 @@ def train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None):
 
         final_payload = {
             "weights": best_global_state,
+            "best_round": best_round,
             "phase1_basis_elements": shared_basis_elements,
-            "phase1_rounds": max(int(getattr(args, "fedmssa_impute_rounds", 20)), 1),
+            "phase1_rounds": planned_basis_rounds,
             "phase2_rounds": actual_rounds,
         }
         _broadcast_to_clients("fedmssa_final_payload", [final_payload] * args.num_clients)
@@ -704,7 +712,7 @@ def train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None):
     rho = max(float(getattr(args, "fedmssa_consensus_weight", 1.0)), 1e-8)
     last_phase1_metrics = None
     phase1_clip = None
-    for round_idx in range(max(int(getattr(args, "fedmssa_impute_rounds", 20)), 1)):
+    for round_idx in range(planned_basis_rounds):
         local_basis, metrics = _optimize_local_basis(observation_pack["train"], consensus_basis, args, dual)
         last_phase1_metrics = metrics
         shifted_basis = local_basis + dual / rho
@@ -724,7 +732,7 @@ def train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None):
 
     if last_phase1_metrics is not None:
         print(
-            f"[FedmSSA Client {ctx.rank}] phase1 done rounds={getattr(args, 'fedmssa_impute_rounds', 20)} "
+            f"[FedmSSA Client {ctx.rank}] phase1 done rounds={planned_basis_rounds} "
             f"rank={rank} missing_ratio={getattr(args, 'fedmssa_missing_ratio', 0.0):.2f} "
             f"recon={last_phase1_metrics['recon']:.6f} consensus={last_phase1_metrics['consensus']:.6f} "
             f"ortho={last_phase1_metrics['ortho']:.6f} diag={last_phase1_metrics['diag']:.6f}",
@@ -747,7 +755,7 @@ def train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None):
     phase2_clip = None
     if args.protection == "dp":
         ctx.arbiter.put("fedmssa_dp_initial_model", {"weights": _clone_state_dict(model.state_dict())})
-    phase2_rounds = max(int(args.epochs) - max(int(getattr(args, "fedmssa_impute_rounds", 20)), 1), 0)
+    phase2_rounds = planned_prediction_rounds
     for round_idx in range(phase2_rounds):
         round_start_state = _clone_state_dict(model.state_dict())
         # The revised monitoring side channel is emitted before any local
@@ -767,16 +775,9 @@ def train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None):
             train_loss = epoch_loss
         total_train_time += time.time() - train_start
 
-        val_start = time.time()
-        val_metrics = _loader_metrics(model, val_loader, scaler, device)
-        total_val_time += time.time() - val_start
-        actual_rounds = round_idx + 1
-
         payload = {
             "weights": _clone_state_dict(model.state_dict()),
             "data_size": len(denoised_train),
-            "val_abs_error_sum": float(val_metrics["abs_error_sum"]),
-            "val_elements": int(val_metrics["elements"]),
         }
         if args.protection == "dp":
             payload["weights"] = _state_delta(payload["weights"], round_start_state)
@@ -787,8 +788,17 @@ def train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None):
             )
         else:
             ctx.arbiter.put(f"fedmssa_phase2_round_{round_idx}", payload)
+        global_weights = extract_ctx_data(ctx, ctx.arbiter.get(f"fedmssa_phase2_weights_{round_idx}"))
+        model.load_state_dict(global_weights, strict=True)
+        val_start = time.time()
+        val_metrics = _loader_metrics(model, val_loader, scaler, device)
+        total_val_time += time.time() - val_start
+        ctx.arbiter.put(f"fedmssa_phase2_val_{round_idx}", {
+            "val_abs_error_sum": float(val_metrics["abs_error_sum"]),
+            "val_elements": int(val_metrics["elements"]),
+        })
         response = extract_ctx_data(ctx, ctx.arbiter.get(f"fedmssa_phase2_response_{round_idx}"))
-        model.load_state_dict(response["weights"], strict=True)
+        actual_rounds = round_idx + 1
 
         print(
             f"[FedmSSA Client {ctx.rank}] round={round_idx} train_loss={train_loss:.4f} "
@@ -812,7 +822,7 @@ def train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None):
     phase1_rounds = int(final_payload.get("phase1_rounds", max(int(getattr(args, "fedmssa_impute_rounds", 20)), 1)))
     phase2_rounds = int(final_payload.get("phase2_rounds", actual_rounds))
     phase1_comm_bytes = phase1_basis_elements * 4 * 2 * phase1_rounds
-    phase2_comm_bytes = params_count * 4 * 2 * max(phase2_rounds, 1)
+    phase2_comm_bytes = params_count * 4 * 2 * phase2_rounds
     eff_comm_mb = round((phase1_comm_bytes + phase2_comm_bytes) / (1024 * 1024), 4)
 
     eff_flops = 0.0
@@ -827,7 +837,7 @@ def train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None):
         pass
 
     return (
-        max(actual_rounds - 1, 0),
+        int(final_payload["best_round"]),
         test_metrics["mae"],
         test_metrics["rmse"],
         test_metrics["mape"],

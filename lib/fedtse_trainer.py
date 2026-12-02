@@ -316,17 +316,17 @@ def train_fedtse_task(ctx, args, setting):
                 total_val_time += (time.time() - val_start)
                 print(f"   ---> [验证(归一化)] Client {ctx.rank} Epoch {epoch} | Norm MAE: {norm_mae:.4f}")
 
-                if norm_mae < best_norm_mae:
-                    best_norm_mae, best_epoch = norm_mae, epoch
-                    best_model_wts = copy.deepcopy(model.state_dict())
                 
                 actual_epochs = epoch + 1
                 if node_mode:
                     ctx.arbiter.put(f"fedtse_val_{epoch}", float(norm_mae))
-                    should_stop = ctx.arbiter.get(f"fedtse_stop_{epoch}")
+                    is_best, should_stop = ctx.arbiter.get(f"fedtse_stop_{epoch}")
                 else:
-                    should_stop = bool(stopper.check_and_sync(norm_mae))
+                    is_best, should_stop = stopper.check_and_sync(norm_mae)
                     ctx.arbiter.put(f"fedtse_stop_{epoch}", should_stop)
+                if is_best:
+                    best_norm_mae, best_epoch = norm_mae, epoch
+                    best_model_wts = copy.deepcopy(model.state_dict())
                 if should_stop:
                     raise EarlyStopSignal("触发早停")
                     
@@ -420,15 +420,16 @@ def train_fedtse_task(ctx, args, setting):
                     val_tag = f"fedtse_val_{epoch}"
                     losses = [ctx.guest.get(val_tag)] + ctx.hosts.get(val_tag)
                     avg_loss = float(np.mean(losses))
-                    if avg_loss < validation_best - 1e-4:
+                    is_best = avg_loss < validation_best - 1e-4
+                    if is_best:
                         validation_best, validation_stale = avg_loss, 0
                     else:
                         validation_stale += 1
                     stop = validation_stale >= 50
                     print(f"[FedTSE Node Clients] epoch={epoch + 1} val_mae={avg_loss:.6f} "
                           f"patience={validation_stale}/50", flush=True)
-                    ctx.guest.put(f"fedtse_stop_{epoch}", stop)
-                    ctx.hosts.put(f"fedtse_stop_{epoch}", stop)
+                    ctx.guest.put(f"fedtse_stop_{epoch}", (is_best, stop))
+                    ctx.hosts.put(f"fedtse_stop_{epoch}", (is_best, stop))
                     if stop:
                         break
                     continue
@@ -472,7 +473,7 @@ def train_fedtse_task(ctx, args, setting):
                 mask = y_real > 0.5
                 valid_mape = int(np.sum(mask))
                 if valid_mape > 0:
-                    total_mape_error_sum += float(np.sum(np.abs(diff[mask]) / y_real[mask]))
+                    total_mape_error_sum += float(np.sum(np.abs(diff[mask]) / y_real[mask]) * 100.0)
                     total_mape_elements += valid_mape
 
         acc_mae = total_abs_error_sum / max(total_elements, 1)

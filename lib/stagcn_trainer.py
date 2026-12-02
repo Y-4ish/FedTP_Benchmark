@@ -192,20 +192,6 @@ def train_stagcn_ec_task(ctx, args, get_setting_func):
         else:
             ctx.hosts.put("neighbor_weights", host_neighbor_weights)
 
-        stopper = ExplicitEarlyStopper(
-            ctx,
-            args,
-            patience=getattr(args, "patience", 50),
-            min_delta=1e-4,
-        )
-        try:
-            for _ in range(args.epochs):
-                if stopper.check_and_sync(eval_loss=0.0):
-                    print("[STAGCN Server] received global early-stop signal", flush=True)
-                    break
-        except Exception:
-            pass
-
         return None, None, None, None, None, None
 
     print(f"[STAGCN Client {ctx.rank}] receiving adjacency and neighbor candidates", flush=True)
@@ -347,8 +333,6 @@ def train_stagcn_ec_task(ctx, args, get_setting_func):
 
     try:
         for epoch in range(args.epochs):
-            epochs_run += 1
-
             train_start = time.time()
             model.train()
             for x, y in train_loader:
@@ -402,12 +386,16 @@ def train_stagcn_ec_task(ctx, args, get_setting_func):
             final_mae = float(val_abs / max(val_elements, 1))
             total_val_time += time.time() - val_start
 
-            if final_mae < best_mae:
+
+            # Edge clients synchronize validation each round. Model payloads
+            # are exchanged only in the initialization phase above.
+            is_best, should_stop = stopper.check_and_sync(final_mae)
+            if is_best:
                 best_mae = final_mae
                 best_epoch = epoch
                 best_model_wts = copy.deepcopy(model.state_dict())
-
-            if stopper.check_and_sync(final_mae):
+            epochs_run += 1
+            if should_stop:
                 print(f"Rank {ctx.rank}: received global early-stop signal", flush=True)
                 raise EarlyStopSignal("STAGCN-EC early stop")
     except EarlyStopSignal:

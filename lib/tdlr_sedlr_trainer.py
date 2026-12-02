@@ -154,7 +154,7 @@ def _eval_loader_real(model, loader, scaler, args):
             mask = y_real > 0.5
             valid = int(mask.sum())
             if valid > 0:
-                total_mape += float((np.abs(diff[mask]) / y_real[mask]).sum())
+                total_mape += float((np.abs(diff[mask]) / y_real[mask]).sum() * 100.0)
                 total_mape_elements += valid
 
     mae = total_abs / max(total_elements, 1)
@@ -393,7 +393,9 @@ def train_tdlr_sedlr_task(ctx, args, setting=None):
     fixed_lr = bool(getattr(args, "benchmark_fixed_lr", False))
     use_tdlr = not fixed_lr and model_name in ("TDLR", "TDLR_SEDLR")
     use_sedlr = not fixed_lr and model_name in ("SEDLR", "TDLR_SEDLR")
-    total_rounds = max(int(getattr(args, "tdlr_stream_rounds", 0) or getattr(args, "epochs", 1)), 1)
+    total_rounds = max(int(
+        getattr(args, "rounds", None) or getattr(args, "tdlr_stream_rounds", 0) or args.epochs
+    ), 1)
 
     if ctx.is_on_arbiter:
         size_g = ctx.guest.get("tdlr_size")

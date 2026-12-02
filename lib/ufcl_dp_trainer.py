@@ -354,11 +354,11 @@ def train_ufcl_dp_task(ctx, args, get_setting_func):
                         elements += int(target.numel())
                 total_val += time.perf_counter() - val_started
                 val_mae = abs_sum / max(elements, 1)
-                if val_mae < best_val:
+                actual_rounds = epoch + 1
+                is_best, should_stop = stopper.check_and_sync(val_mae)
+                if is_best:
                     best_val, best_epoch = val_mae, epoch
                     best_state = copy.deepcopy(model.state_dict())
-                actual_rounds = epoch + 1
-                should_stop = bool(stopper.check_and_sync(val_mae))
                 if ctx.is_on_guest:
                     ctx.arbiter.put(f"{prefix}_stop_{epoch}", should_stop)
                 current_lr = float(optimizer.param_groups[0]["lr"])

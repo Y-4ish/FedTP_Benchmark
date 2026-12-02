@@ -60,6 +60,15 @@ def _floating_state_dict(model):
         if key != "adj" and value.is_floating_point()
     }
 
+def _window_round_budgets(args):
+    if getattr(args, "rounds", None) is None:
+        return (args.epochs,) * args.time_window_num
+    if args.time_window_num < 1:
+        raise ValueError("Fed4TP requires at least one time window")
+    base, remainder = divmod(args.rounds, args.time_window_num)
+    return tuple(base + (index < remainder) for index in range(args.time_window_num))
+
+
 def train_fed4tp_task(ctx, args, setting=None):
     """
     Fed4TP 终极严谨版: TWT(嵌套循环+先右后左搜索) + MPL(参数交集) + GLD(余弦相似度)
@@ -67,6 +76,7 @@ def train_fed4tp_task(ctx, args, setting=None):
     # ==========================================
     #            Server 端逻辑 
     # ==========================================
+    window_budgets = _window_round_budgets(args)
     if ctx.is_on_arbiter:
         print("[Fed4TP Server] 启动...")
         num_clients = args.num_clients
@@ -84,8 +94,8 @@ def train_fed4tp_task(ctx, args, setting=None):
             dp_client_weights = [initial_guest] + initial_hosts
         
         # 【TWT 修复】：外层 Time Window，内层 Epoch
-        for t in range(args.time_window_num):
-            for e in range(args.epochs):
+        for t, window_rounds in enumerate(window_budgets):
+            for e in range(window_rounds):
                 tag = f"{t}_{e}"
                 print(f"\n[Server] Window {t} | Epoch {e} Start...")
                 
@@ -256,7 +266,9 @@ def train_fed4tp_task(ctx, args, setting=None):
         
         try:
             # 【TWT 修复】：外层 Time Window，内层 Epoch
-            for t in range(args.time_window_num):
+            for t, window_rounds in enumerate(window_budgets):
+                if window_rounds == 0:
+                    continue
                 
                 # --- 1. TWT 核心逻辑：空窗判定与回退 (基于时间窗粒度) ---
                 current_dataset = twt_data_list[t]
@@ -276,7 +288,7 @@ def train_fed4tp_task(ctx, args, setting=None):
                     local_data_size = len(current_dataset)
                     print(f"[Client {ctx.rank}] Window {t} 为空！向 {'右' if right < len(twt_data_list) and len(twt_data_list[right]) > 0 else '左'} 借用数据，隔离上传。")
                 
-                for e in range(args.epochs):
+                for e in range(window_rounds):
                     tag = f"{t}_{e}"
                     round_start_weights = _floating_state_dict(model)
                     protocol_started = _time.perf_counter()
@@ -459,12 +471,12 @@ def train_fed4tp_task(ctx, args, setting=None):
                     print(str(eval_log))
                     
                     # 使用归一化的 MAE 记录最优权重 (防抖动)
-                    if norm_val_mae < best_norm_mae:
-                        best_norm_mae, best_global_epoch = norm_val_mae, global_epoch_counter
-                        best_model_wts = copy.deepcopy(model.state_dict())
 
                     # --- 8. 早停检测 ---
-                    should_stop = bool(stopper.check_and_sync(float(norm_val_mae)))
+                    is_best, should_stop = stopper.check_and_sync(float(norm_val_mae))
+                    if is_best:
+                        best_norm_mae, best_global_epoch = norm_val_mae, global_epoch_counter
+                        best_model_wts = copy.deepcopy(model.state_dict())
                     ctx.arbiter.put(f"fed4tp_stop_{tag}", should_stop)
                     global_epoch_counter += 1
                     
@@ -511,7 +523,7 @@ def train_fed4tp_task(ctx, args, setting=None):
 
         acc_mae = test_mae / test_elements
         acc_rmse = math.sqrt(test_rmse / test_elements)
-        acc_mape = (test_mape / valid_mape_count) if valid_mape_count > 0 else 0.0
+        acc_mape = (test_mape / valid_mape_count) * 100.0 if valid_mape_count > 0 else 0.0
         synchronize_cuda_for_timing(args.device)
         eff_test_time = round(_time.perf_counter() - test_start, 4)
         print(

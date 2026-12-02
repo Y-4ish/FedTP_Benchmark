@@ -168,34 +168,6 @@ def train_fedavg_dp_task(ctx, args, get_setting_func):
                     flush=True,
                 )
 
-                model.eval()
-                validation_started = time.perf_counter()
-                absolute_error = squared_error = 0.0
-                element_count = 0
-                with torch.no_grad():
-                    for batch in val_loader:
-                        x, y = _unpack_xy(batch)
-                        x, y = x.to(args.device), y.to(args.device)
-                        prediction, y = _prediction_and_target(model, x, y)
-                        diff = prediction - y
-                        absolute_error += float(diff.abs().sum().item())
-                        squared_error += float(diff.square().sum().item())
-                        element_count += int(y.numel())
-                norm_mae = absolute_error / max(element_count, 1)
-                norm_rmse = math.sqrt(squared_error / max(element_count, 1))
-                total_val_time += time.perf_counter() - validation_started
-                print(
-                    f"[{label}-DP] rank={ctx.rank} round={epoch + 1} "
-                    f"norm_mae={norm_mae:.8f} norm_rmse={norm_rmse:.8f}",
-                    flush=True,
-                )
-                if norm_mae < best_norm_mae:
-                    best_norm_mae = norm_mae
-                    best_epoch = epoch
-                    best_model_wts = {name: value.detach().cpu().clone() for name, value in model.state_dict().items()}
-                actual_epochs = epoch + 1
-                should_stop = bool(stopper.check_and_sync(norm_mae))
-
                 local_end = _floating_trainable_state(model)
                 delta = {name: local_end[name] - round_start[name] for name in round_start}
                 if not is_he and float(args.dp_clip_norm) <= 0:
@@ -239,6 +211,34 @@ def train_fedavg_dp_task(ctx, args, get_setting_func):
                     total_train_time += float(he_seconds)
                 updated = {name: round_start[name] + value.cpu() for name, value in global_delta.items()}
                 model.load_state_dict(updated, strict=False)
+                model.eval()
+                validation_started = time.perf_counter()
+                absolute_error = squared_error = 0.0
+                element_count = 0
+                with torch.no_grad():
+                    for batch in val_loader:
+                        x, y = _unpack_xy(batch)
+                        x, y = x.to(args.device), y.to(args.device)
+                        prediction, y = _prediction_and_target(model, x, y)
+                        diff = prediction - y
+                        absolute_error += float(diff.abs().sum().item())
+                        squared_error += float(diff.square().sum().item())
+                        element_count += int(y.numel())
+                norm_mae = absolute_error / max(element_count, 1)
+                norm_rmse = math.sqrt(squared_error / max(element_count, 1))
+                total_val_time += time.perf_counter() - validation_started
+                print(
+                    f"[{label}-DP] rank={ctx.rank} round={epoch + 1} "
+                    f"norm_mae={norm_mae:.8f} norm_rmse={norm_rmse:.8f}",
+                    flush=True,
+                )
+                actual_epochs = epoch + 1
+                is_best, should_stop = stopper.check_and_sync(norm_mae)
+                if is_best:
+                    best_norm_mae = norm_mae
+                    best_epoch = epoch
+                    best_model_wts = {name: value.detach().cpu().clone() for name, value in model.state_dict().items()}
+
                 if ctx.is_on_guest:
                     ctx.arbiter.put(f"{tag_prefix}_stop_{epoch}", should_stop)
                 if should_stop:

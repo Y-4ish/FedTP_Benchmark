@@ -1,3 +1,4 @@
+import copy
 import math
 import time
 
@@ -296,7 +297,10 @@ def train_fedagat_masked_global_id(ctx, args, get_setting, log_experiment_result
                 flush=True,
             )
             if control.get("is_best", False):
-                best_state = _param_state(model)
+                best_state = {
+                    key: value.detach().cpu().clone() if torch.is_tensor(value) else copy.deepcopy(value)
+                    for key, value in model.state_dict().items()
+                }
                 best_epoch = epoch
             if control.get("stop", False):
                 break
@@ -371,7 +375,7 @@ def train_fedagat_masked_global_id(ctx, args, get_setting, log_experiment_result
         return
 
     if best_state is not None:
-        _load_param_state(model, best_state, args.device)
+        model.load_state_dict(best_state)
     else:
         best_epoch = max(0, last_epoch - 1)
 

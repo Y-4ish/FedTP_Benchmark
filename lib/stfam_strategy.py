@@ -380,11 +380,13 @@ def train_stfam(ctx, model, optimizer, train_loader, val_loader, test_loader, lo
 
                 print(f"   ---> [STFAM 验证结果(Norm)] Epoch {epoch} | MAE: {norm_mae:.4f} | RMSE: {norm_rmse:.4f}")
 
-                if norm_mae < best_norm_mae:
+
+                is_best, should_stop = stopper.check_and_sync(norm_mae)
+                if is_best:
                     best_norm_mae, best_epoch = norm_mae, epoch
                     best_model_wts = copy.deepcopy(model.state_dict())
-
-                should_stop = stopper.check_and_sync(norm_mae)
+                if ctx.is_on_guest:
+                    ctx.arbiter.put(f"stfam_stop_{epoch}", bool(should_stop))
                 if should_stop:
                     print(f"Rank {ctx.rank}: 🛑 收到全局早停信号，在第 {actual_epochs} 轮提前跳出！")
                     raise EarlyStopSignal("触发早停")
@@ -451,6 +453,8 @@ def train_stfam(ctx, model, optimizer, train_loader, val_loader, test_loader, lo
                 global_state_prev = global_state 
                 ctx.guest.put(f"global_params_{epoch}", global_state)
                 ctx.hosts.put(f"global_params_{epoch}", [global_state] * len(all_norms[1:]))
+                if ctx.guest.get(f"stfam_stop_{epoch}"):
+                    break
 
     except EarlyStopSignal:
         if not is_server:

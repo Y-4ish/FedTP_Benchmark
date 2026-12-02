@@ -173,6 +173,8 @@ def train_twomgtcn_task(ctx, args, get_setting):
             
             ctx.guest.put(f"agg_w_{epoch}", personalized_weights[0])
             ctx.hosts.put(f"agg_w_{epoch}", personalized_weights[1:] if len(personalized_weights) > 2 else personalized_weights[1])
+            if ctx.guest.get(f"twomgtcn_stop_{epoch}"):
+                break
             
         return None
 
@@ -317,7 +319,7 @@ def train_twomgtcn_task(ctx, args, get_setting):
                 norm_val_mae = float(val_mae / total_val_elements)
                 norm_val_mse = float(val_mse / total_val_elements)
                 norm_val_rmse = math.sqrt(norm_val_mse)
-                real_val_mape = float(val_mape / valid_val_mape_count) if valid_val_mape_count > 0 else 0.0
+                real_val_mape = float(val_mape / valid_val_mape_count * 100.0) if valid_val_mape_count > 0 else 0.0
                 
                 total_val_time += (time.time() - val_start)
                 actual_epochs = epoch + 1
@@ -325,11 +327,14 @@ def train_twomgtcn_task(ctx, args, get_setting):
              
                 print(f"   ---> [验证结果] Client {ctx.rank} Epoch {epoch} | eval_mae: {norm_val_mae:.4f} | eval_rmse: {norm_val_rmse:.4f} | eval_mse: {norm_val_mse:.4f} | eval_mape: {real_val_mape:.4f}")
 
-                if norm_val_mae < best_mae:
+                
+                is_best, should_stop = stopper.check_and_sync(norm_val_mae)
+                if is_best:
                     best_mae, best_rmse, best_epoch = norm_val_mae, norm_val_rmse, epoch
                     best_model_wts = copy.deepcopy(model.state_dict())
-                
-                if stopper.check_and_sync(norm_val_mae):
+                if ctx.is_on_guest:
+                    ctx.arbiter.put(f"twomgtcn_stop_{epoch}", should_stop)
+                if should_stop:
                     print(f"Rank {ctx.rank}: 🛑 收到全局早停信号，抛出中断异常！")
                     raise EarlyStopSignal("触发早停机制")
                 
@@ -381,7 +386,7 @@ def train_twomgtcn_task(ctx, args, get_setting):
         # 结算最终的物理指标 (写进 CSV 的数据)
         acc_mae = test_mae / test_elements
         acc_rmse = math.sqrt(test_rmse / test_elements)
-        acc_mape = (test_mape / valid_test_mape_count) if valid_test_mape_count > 0 else 0.0
+        acc_mape = (test_mape / valid_test_mape_count) * 100.0 if valid_test_mape_count > 0 else 0.0
         
         eff_test_time = round(time.time() - test_start, 4)
         comm_params = sum(p.numel() for p in model.parameters())

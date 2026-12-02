@@ -569,9 +569,8 @@ def run_refol_client(ctx, args, setting, total_rounds):
             stop_decision = stopper.check_and_sync(local_norm_mae)
             is_best = bool(getattr(stop_decision, "is_best", False))
             should_stop = bool(stop_decision)
-        # Historical REFOL evaluates the local model from its best validation
-        # round, rather than silently evaluating the final streamed update.
-        if is_best or best_state is None or local_norm_mae < best_norm_mae:
+        # Preserve the client's online state from the collectively selected round.
+        if is_best:
             best_norm_mae = local_norm_mae
             best_epoch = rround
             best_state = {
@@ -650,7 +649,7 @@ def run_refol_client(ctx, args, setting, total_rounds):
     acc_mae = round(test_mae / test_elements, 4)
     acc_rmse = round(math.sqrt(test_rmse / test_elements), 4)
     acc_mse = round(acc_rmse ** 2, 4)
-    acc_mape = round((test_mape / valid_test_mape_count) if valid_test_mape_count > 0 else 0.0, 4)
+    acc_mape = round((test_mape / valid_test_mape_count) * 100.0 if valid_test_mape_count > 0 else 0.0, 4)
     synchronize_cuda_for_timing(args.device)
     eff_test_time = round(time.perf_counter() - test_start_t, 4)
     print(

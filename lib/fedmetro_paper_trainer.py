@@ -38,7 +38,6 @@ def train_fedmetro_paper(ctx, args, get_setting, log_experiment_results):
         ctx.arbiter.put('fedmetro_loader_sizes', {part: len(loader) for part, loader in loaders.items()})
         best_state = None
         best_epoch = -1
-        best_val = float('inf')
         total_train_time = total_val_time = 0.0
         rounds = 0
     else:
@@ -136,14 +135,14 @@ def train_fedmetro_paper(ctx, args, get_setting, log_experiment_results):
             val_stats = evaluate('val', epoch)
             total_val_time += time.time() - started
             val_mae = val_stats[0] / max(val_stats[2], 1)
-            if val_mae < best_val:
-                best_val = val_mae
+            ctx.arbiter.put(f'fedmetro_val_{epoch}', val_mae)
+            decision = ctx.arbiter.get(f'fedmetro_stop_{epoch}')
+            if isinstance(decision, list):
+                decision = decision[0]
+            is_best, stop = decision
+            if is_best:
                 best_epoch = epoch
                 best_state = copy.deepcopy(model.state_dict())
-            ctx.arbiter.put(f'fedmetro_val_{epoch}', val_mae)
-            stop = ctx.arbiter.get(f'fedmetro_stop_{epoch}')
-            if isinstance(stop, list):
-                stop = stop[0]
             if stop:
                 break
         else:
@@ -156,12 +155,13 @@ def train_fedmetro_paper(ctx, args, get_setting, log_experiment_results):
                 serve_batch(f'fedmetro_val_{epoch}_{step}', training=False)
             scores = [ctx.guest.get(f'fedmetro_val_{epoch}')] + as_list(ctx.hosts.get(f'fedmetro_val_{epoch}'))
             score = sum(scores) / len(scores)
-            if score < best_global - 1e-4:
+            is_best = score < best_global - 1e-4
+            if is_best:
                 best_global, stale = score, 0
             else:
                 stale += 1
             stop = stale >= 50
-            broadcast(f'fedmetro_stop_{epoch}', stop, len(states) - 1)
+            broadcast(f'fedmetro_stop_{epoch}', (is_best, stop), len(states) - 1)
             if stop:
                 break
 
@@ -183,7 +183,7 @@ def train_fedmetro_paper(ctx, args, get_setting, log_experiment_results):
         acc_mae=round(mae, 4), acc_mse=round(mse, 4), acc_rmse=round(math.sqrt(mse), 4),
         acc_mape=round(100 * mape_sum / max(mape_elements, 1), 4),
         acc_elements=elements, acc_abs_error_sum=round(absolute, 4),
-        acc_sq_error_sum=round(squared, 4), acc_mape_error_sum=round(mape_sum, 4),
+        acc_sq_error_sum=round(squared, 4), acc_mape_error_sum=round(mape_sum * 100.0, 4),
         acc_mape_elements=mape_elements, eff_train_time=round(total_train_time, 2),
         eff_val_time=round(total_val_time / max(rounds, 1), 4),
         eff_test_time=round(elapsed, 4),

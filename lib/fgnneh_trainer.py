@@ -309,16 +309,16 @@ def train_fgnneh_task(ctx, args, get_setting_fn):
                 # 【修改】：在 print 中加上 Norm Val MAPE 的打印
                 print(f"[Client {ctx.rank}] Epoch {epoch} | Train Loss: {epoch_loss/max(1, STEPS):.4f} | Norm Val MAE: {norm_val_mae:.4f} | Norm Val RMSE: {norm_val_rmse:.4f} | Norm Val MAPE: {norm_val_mape:.2f}%", flush=True)
                 
-                if norm_val_mae < best_norm_mae:
-                    best_norm_mae = norm_val_mae
-                    best_epoch = epoch
-                    best_model_wts = copy.deepcopy(model.state_dict())
 
 
                 feedback_mape = physical_mape_sum / max(physical_mape_count, 1)
                 ctx.arbiter.put(f"perf_{epoch}", float(feedback_mape))
 
-                should_stop = stopper.check_and_sync(norm_val_mae)
+                is_best, should_stop = stopper.check_and_sync(norm_val_mae)
+                if is_best:
+                    best_norm_mae = norm_val_mae
+                    best_epoch = epoch
+                    best_model_wts = copy.deepcopy(model.state_dict())
                 if ctx.is_on_guest:
                     # The Arbiter owns the split-training loop and must leave
                     # it when the Guest's synchronized 50-round decision fires.
@@ -469,7 +469,7 @@ def train_fgnneh_task(ctx, args, get_setting_fn):
 
         acc_mae = test_mae / test_elements
         acc_rmse = math.sqrt(test_rmse / test_elements)
-        acc_mape = (test_mape / valid_mape_count) if valid_mape_count > 0 else 0.0
+        acc_mape = (test_mape / valid_mape_count) * 100.0 if valid_mape_count > 0 else 0.0
         
         eff_test_time = time.time() - test_start_t
         eff_val_time = total_val_time / max(actual_epochs, 1) 

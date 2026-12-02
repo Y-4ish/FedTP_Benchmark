@@ -217,47 +217,6 @@ def train_fcfedgcn_task(ctx, args, get_setting_func):
                 avg_step_loss = epoch_train_loss / max(STEPS_PER_EPOCH * args.local_epochs, 1)
                 print(f"[Client {ctx.rank}] Round {epoch} | Local Train Loss: {avg_step_loss:.4f}")
                 
-                # ---------------- Client 验证 (使用归一化数据) ----------------
-                model.eval()
-                val_start = time.time()
-                val_mae, val_rmse = 0.0, 0.0
-                val_elements = 0
-                
-                with torch.no_grad():
-                    for x_val, y_val in val_loader:
-                        x_val, y_val = x_val.to(args.device), y_val.to(args.device)
-                        pred_val = model(x_val)
-                        
-                        if y_val.dim() == 4 and y_val.shape[-1] == 1: y_val = y_val.squeeze(-1)
-                        if pred_val.dim() == 4 and pred_val.shape[-1] == 1: pred_val = pred_val.squeeze(-1)
-                        if pred_val.shape != y_val.shape: pred_val = pred_val.reshape_as(y_val)
-                        
-                        # 严格验证：直接用模型输出算误差，绝对不反归一化
-                        y_cpu = y_val.cpu().numpy()
-                        pred_cpu = pred_val.cpu().numpy()
-                        val_mae += np.sum(np.abs(y_cpu - pred_cpu))
-                        val_rmse += np.sum((y_cpu - pred_cpu)**2)
-                        val_elements += y_cpu.size
-                        
-                norm_val_mae = val_mae / val_elements
-                norm_val_rmse = math.sqrt(val_rmse / val_elements)
-                total_val_time += (time.time() - val_start)
-                
-                print(f"   ---> [验证集] Client {ctx.rank} Round {epoch} | Norm MAE: {norm_val_mae:.4f} | Norm RMSE: {norm_val_rmse:.4f}")
-                
-                # 保存最佳模型
-                if norm_val_mae < best_norm_mae:
-                    best_norm_mae = norm_val_mae
-                    best_epoch = epoch
-                    best_model_wts = {k: v.cpu().clone() for k, v in model.state_dict().items()}
-                
-                actual_epochs = epoch + 1  # 记录实际跑的通信轮数
-                
-                # 早停判定 (异常拦截跳出)
-                # Complete this round before stopping.  Exiting before the
-                # upload leaves the Arbiter blocked on weights_{epoch}.
-                should_stop = bool(stopper.check_and_sync(norm_val_mae))
-                
                 # ---------------- 参数上传与联邦聚合 ----------------
                 # 【严格复现】：因为维度通过 Padding 统一了，所以所有 GCN 权重都可以上传。
                 # 只需剔除掉不需要更新的静态缓冲 (adj, fca_features) 以节省带宽
@@ -361,6 +320,47 @@ def train_fcfedgcn_task(ctx, args, get_setting_func):
                         he_arbiter_seconds = he_arbiter_seconds[0]
                     total_train_time += float(he_arbiter_seconds)
                 model.load_state_dict(global_weights_data, strict=False)
+                # ---------------- Client 验证 (使用归一化数据) ----------------
+                model.eval()
+                val_start = time.time()
+                val_mae, val_rmse = 0.0, 0.0
+                val_elements = 0
+                
+                with torch.no_grad():
+                    for x_val, y_val in val_loader:
+                        x_val, y_val = x_val.to(args.device), y_val.to(args.device)
+                        pred_val = model(x_val)
+                        
+                        if y_val.dim() == 4 and y_val.shape[-1] == 1: y_val = y_val.squeeze(-1)
+                        if pred_val.dim() == 4 and pred_val.shape[-1] == 1: pred_val = pred_val.squeeze(-1)
+                        if pred_val.shape != y_val.shape: pred_val = pred_val.reshape_as(y_val)
+                        
+                        # 严格验证：直接用模型输出算误差，绝对不反归一化
+                        y_cpu = y_val.cpu().numpy()
+                        pred_cpu = pred_val.cpu().numpy()
+                        val_mae += np.sum(np.abs(y_cpu - pred_cpu))
+                        val_rmse += np.sum((y_cpu - pred_cpu)**2)
+                        val_elements += y_cpu.size
+                        
+                norm_val_mae = val_mae / val_elements
+                norm_val_rmse = math.sqrt(val_rmse / val_elements)
+                total_val_time += (time.time() - val_start)
+                
+                print(f"   ---> [验证集] Client {ctx.rank} Round {epoch} | Norm MAE: {norm_val_mae:.4f} | Norm RMSE: {norm_val_rmse:.4f}")
+                
+                # 保存最佳模型
+                
+                actual_epochs = epoch + 1  # 记录实际跑的通信轮数
+                
+                # 早停判定 (异常拦截跳出)
+                # Complete this round before stopping.  Exiting before the
+                # upload leaves the Arbiter blocked on weights_{epoch}.
+                is_best, should_stop = stopper.check_and_sync(norm_val_mae)
+                if is_best:
+                    best_norm_mae = norm_val_mae
+                    best_epoch = epoch
+                    best_model_wts = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+                
                 if ctx.is_on_guest:
                     ctx.arbiter.put(f"fcfedgcn_stop_{epoch}", should_stop)
                 if should_stop:
