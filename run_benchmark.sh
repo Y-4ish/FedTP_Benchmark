@@ -36,7 +36,7 @@ Options:
 
 Every run uses at most 1000 federated rounds, 50-round early stopping,
 batch_size=64, t_in=12, t_out=3, Adam, and a constant learning rate of 0.01.
-Local training follows each method where compatible with these settings.
+Every method uses --local_epochs 1.
 Extra arguments cannot override these benchmark settings.
 
 Examples:
@@ -80,6 +80,8 @@ done
 # Reject benchmark overrides even when argparse would otherwise accept them.
 for arg in "${EXTRA_ARGS[@]}"; do
   case "$arg" in
+    --local_epochs|--local_epochs=*|--local_epoch|--local_epoch=*)
+      echo "Benchmark argument is fixed by this script: $arg" >&2; exit 2 ;;
     --model|--model=*|--dataset_name|--dataset_name=*|--feature_type|--feature_type=*|--num_clients|--num_clients=*|--batch_size|--batch_size=*|--t_in|--t_in=*|--t_out|--t_out=*|--epochs|--epochs=*|--round|--round=*|--rounds|--rounds=*|--lr|--lr=*|--stfam_lstm_lr|--stfam_lstm_lr=*|--stfam_cnn_lr|--stfam_cnn_lr=*|--fedmssa_impute_lr|--fedmssa_impute_lr=*|--benchmark_fixed_lr|--benchmark_fixed_lr=*|--patience|--patience=*|--early_stop_patience|--early_stop_patience=*|--fedmssa_patience|--fedmssa_patience=*|--tdlr_patience|--tdlr_patience=*|--tdlr_stream_rounds|--tdlr_stream_rounds=*|--time_window_num|--time_window_num=*|--result_root|--result_root=*)
       echo "Benchmark argument is fixed by this script: $arg" >&2; exit 2 ;;
   esac
@@ -116,7 +118,7 @@ for requested in "${REQUESTED_MODELS[@]}"; do
   name="$(canonical_model "$requested")"
   model="$name"
   trainer_mode=""
-  hidden_dim=64 lr=0.01 rounds=1000 seed=42 local_epochs=1 loss_func=mae
+  hidden_dim=64 lr=0.01 rounds=1000 seed=42 loss_func=mae
   model_args=()
 
   case "$name" in
@@ -127,11 +129,11 @@ for requested in "${REQUESTED_MODELS[@]}"; do
     UFCL_GWN) trainer_mode=ufcl; model_args+=(--lambda_1 5.0 --lambda_2 0.1 --temperature 0.5) ;;
     DyHSL) model_args+=(--wd 0.0001 --dyhsl_num_backbone_layers 7 --dyhsl_num_head_layers 2 --dyhsl_num_hyper_edge 32 --dyhsl_winsize 2 --dyhsl_dropout 0 --dyhsl_scales 1,2,3,4,6,12) ;;
     FedTSE) hidden_dim=100 ;;
-    FedOSTC) hidden_dim=64; local_epochs=5 ;;
-    pFedCTP) hidden_dim=16; local_epochs=150; loss_func=mse; model_args+=(--target_epochs 50) ;;
+    FedOSTC) hidden_dim=64 ;;
+    pFedCTP) hidden_dim=16; loss_func=mse; model_args+=(--target_epochs 50) ;;
     FedTPS) model_args+=(--fedtps_k 2) ;;
     FedGODE) loss_func=smoothl1 ;;
-    FedGTP) local_epochs=2; model_args+=(--poly_k 4 --node_emb_dim 2) ;;
+    FedGTP) model_args+=(--poly_k 4 --node_emb_dim 2) ;;
     FedSTN) ;;
     CNFGNN) ;;
     FCGCN) loss_func=mse; model_args+=(--fcgcn_adj_residual_alpha 0) ;;
@@ -139,15 +141,15 @@ for requested in "${REQUESTED_MODELS[@]}"; do
     FGNNEH) hidden_dim=32; model_args+=(--fgnneh_n_components 8 --fgnneh_alpha 0.1 --fgnneh_beta 0.05) ;;
     FedMetro) seed=12
       model_args+=(--node_emb_dim 6 --poly_k 2 --fedmetro_act_k 4 --fedmetro_grad_clip 0 --fedmetro_d_D 32 --fedmetro_mask_beta 0.66 --fedmetro_mask_gamma -0.1 --fedmetro_mask_zeta 1.1 --lambda_reg 0.001 --sparsification_threshold 0.8) ;;
-    STFAM) local_epochs=10; loss_func=mse; model_args+=(--stfam_embed_dim 64 --tsvd_dim 10 --num_clusters 3 --stfam_lstm_lr 0.01 --stfam_cnn_lr 0.01) ;;
+    STFAM) loss_func=mse; model_args+=(--stfam_embed_dim 64 --tsvd_dim 10 --num_clusters 3 --stfam_lstm_lr 0.01 --stfam_cnn_lr 0.01) ;;
     FedSTG) hidden_dim=32; model_args+=(--node_emb_dim 32 --fedstg_alpha 0.01 --fedstg_beta 0.5 --fedstg_sigma 0.0 --fedstg_kappa 0.0) ;;
     FUELS) model_args+=(--fuels_dr 128 --fuels_c 6 --fuels_q 6 --fuels_tau 0.02 --fuels_rho 5.0 --fuels_beta_percentile 50.0 --fuels_intra_weight 1.0 --fuels_aug_noise_std 0.01 --fuels_aug_mask_ratio 0.10 --fuels_aug_shift_prob 0.50) ;;
     FedGRU) hidden_dim=50; loss_func=mse ;;
-    Fed4TP) model=FedGRU; trainer_mode=fed4tp; hidden_dim=100; local_epochs=10; loss_func=mse; model_args+=(--fed4tp_gd_use --fed4tp_mg_use --time_window_num 5 --rho 0.1) ;;
+    Fed4TP) model=FedGRU; trainer_mode=fed4tp; hidden_dim=100; loss_func=mse; model_args+=(--fed4tp_gd_use --fed4tp_mg_use --time_window_num 5 --rho 0.1) ;;
     SFL_RNN) trainer_mode=sfl; model_args+=(--sfl_lambda 0.1 --sfl_m_steps 1 --sfl_gamma 0.01) ;;
-    FedmSSA) local_epochs=10; loss_func=mse; model_args+=(--fedmssa_page_length 50 --fedmssa_rank 0 --fedmssa_sv_scale 2.0 --fedmssa_lstm_layers 2 --fedmssa_dropout 0.0 --fedmssa_missing_ratio 0.0 --fedmssa_impute_rounds 100 --fedmssa_impute_local_steps 50 --fedmssa_impute_lr 0.01 --fedmssa_consensus_weight 1.0 --fedmssa_ortho_weight 1.0 --fedmssa_diag_weight 0.2 --fedmssa_server_momentum 0.0) ;;
-    REFOL) hidden_dim=128; local_epochs=5; loss_func=mse; model_args+=(--kl_threshold 0.0003 --refol_aggregation gcn) ;;
-    TDLR|SEDLR|TDLR_SEDLR) hidden_dim=128; local_epochs=5; loss_func=mae; model_args+=(--tdlr_patience 50 --sedlr_occ_threshold 30 --sedlr_warmup_rounds 0 --sedlr_cooldown_rounds 0) ;;
+    FedmSSA) loss_func=mse; model_args+=(--fedmssa_page_length 50 --fedmssa_rank 0 --fedmssa_sv_scale 2.0 --fedmssa_lstm_layers 2 --fedmssa_dropout 0.0 --fedmssa_missing_ratio 0.0 --fedmssa_impute_rounds 100 --fedmssa_impute_local_steps 50 --fedmssa_impute_lr 0.01 --fedmssa_consensus_weight 1.0 --fedmssa_ortho_weight 1.0 --fedmssa_diag_weight 0.2 --fedmssa_server_momentum 0.0) ;;
+    REFOL) hidden_dim=128; loss_func=mse; model_args+=(--kl_threshold 0.0003 --refol_aggregation gcn) ;;
+    TDLR|SEDLR|TDLR_SEDLR) hidden_dim=128; loss_func=mae; model_args+=(--tdlr_patience 50 --sedlr_occ_threshold 30 --sedlr_warmup_rounds 0 --sedlr_cooldown_rounds 0) ;;
     ISTGNN) loss_func=mse ;;
     *) echo "Unsupported model: $requested (use --list-models)" >&2; exit 2 ;;
   esac
@@ -167,13 +169,12 @@ for requested in "${REQUESTED_MODELS[@]}"; do
       command=("$PYTHON_BIN" -u run/fate_main.py
         --model "$model" --dataset_name "$dataset" --feature_type "$feature"
         --num_clients "$NUM_CLIENTS" --device "$DEVICE"
-        --rounds "$rounds" --lr "$lr" --benchmark_fixed_lr --hidden_dim "$hidden_dim"
-        --local_epochs "$local_epochs" --seed "$seed"
+        --rounds "$rounds" --lr "$lr" --benchmark_fixed_lr --hidden_dim "$hidden_dim" --seed "$seed"
         --normalizer "$(case "$name" in FCGCN|FCFedGCN) echo max01 ;; *) echo std ;; esac)" --loss_func "$loss_func"
         --train_ratio 0.7 --val_ratio 0.1 --test_ratio 0.2
         "${model_args[@]}" "${EXTRA_ARGS[@]}")
       if [[ -n "$trainer_mode" ]]; then command+=(--trainer_mode "$trainer_mode"); fi
-      command+=(--batch_size 64 --t_in 12 --t_out 3 --result_root "$result_root")
+      command+=(--batch_size 64 --t_in 12 --t_out 3 --local_epochs 1 --result_root "$result_root")
       printf '[benchmark] %s %s %s: ' "$name" "$dataset" "$feature"
       printf '%q ' "${command[@]}"
       printf '\n'
