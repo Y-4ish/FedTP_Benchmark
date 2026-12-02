@@ -42,6 +42,10 @@ from .argparser import HfArgumentParser
 logger = logging.getLogger(__name__)
 
 
+class FedAvgEarlyStopComplete(Exception):
+    """The client early-stopped and finished writing its results."""
+
+
 class MultiProcessLauncher:
     def __init__(
         self,
@@ -64,6 +68,10 @@ class MultiProcessLauncher:
 
         multiprocessing.set_start_method("spawn")
         self.world_size = len(args.parties)
+        self.arbiter_ranks = {
+            rank for rank, party in enumerate(args.parties)
+            if (party.split(":", 1)[0] if isinstance(party, str) else party[0]) == "arbiter"
+        }
         self.processes: List[multiprocessing.Process] = []
         self.output_or_exception_q = Queue()
         self.safe_to_exit = Event()  # barrier
@@ -153,9 +161,13 @@ class MultiProcessLauncher:
 
             try:
                 profile_start()
-                f(ctx)
+                early_stopped = False
+                try:
+                    f(ctx)
+                except FedAvgEarlyStopComplete:
+                    early_stopped = True
                 profile_ends()
-                output_or_exception_q.put((args.rank, None, None))
+                output_or_exception_q.put((args.rank, None, early_stopped))
                 safe_to_exit.wait()
 
             except Exception as e:
@@ -179,14 +191,20 @@ class MultiProcessLauncher:
         logger = logging.getLogger(__name__)
 
         uncompleted_ranks = set(range(len(self.processes)))
+        client_ranks = set(range(self.world_size)) - self.arbiter_ranks
+        early_stopped_ranks = set()
         for i in range(len(self.processes)):
-            rank, e, exc_traceback = self.output_or_exception_q.get()
+            rank, e, detail = self.output_or_exception_q.get()
             uncompleted_ranks.remove(rank)
             if e is not None:
-                self._exception_tb[rank] = exc_traceback
+                self._exception_tb[rank] = detail
                 return 1
-            else:
-                logger.info(f"rank {rank} exited successfully, waiting for other ranks({uncompleted_ranks}) to exit")
+            if detail is True:
+                early_stopped_ranks.add(rank)
+            if early_stopped_ranks == client_ranks and uncompleted_ranks and uncompleted_ranks <= self.arbiter_ranks:
+                logger.info("FedAvg clients saved early-stop results; cleaning up remaining arbiter ranks %s", uncompleted_ranks)
+                return 0
+            logger.info(f"rank {rank} exited successfully, waiting for other ranks({uncompleted_ranks}) to exit")
         else:
             return 0
 
