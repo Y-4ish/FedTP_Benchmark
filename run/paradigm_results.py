@@ -161,6 +161,7 @@ def _to_int(value, default=0):
 
 
 def _sample_level_metrics(rows):
+    """Aggregate percentage-point MAPE numerators over valid targets."""
     total_elements = sum(_to_int(r.get("elements")) for r in rows)
     total_abs = sum(_to_float(r.get("abs_error_sum")) for r in rows)
     total_sq = sum(_to_float(r.get("sq_error_sum")) for r in rows)

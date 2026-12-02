@@ -59,8 +59,9 @@ def _log_cuda_environment(prefix="[DeviceCheck]"):
         f"device_count={device_count}",
         flush=True,
     )
-from fate.arch.launchers.multiprocess_launcher import launch
+from fate.arch.launchers.multiprocess_launcher import FedAvgEarlyStopComplete, launch
 from fate.ml.nn.homo.fedavg import FedAVGArguments, FedAVGClient, FedAVGServer, TrainingArguments
+from transformers import TrainerCallback
 from transformers.trainer import Trainer
 from torch.utils.data import TensorDataset, DataLoader
 from lib.ufcl_trainer import UFCLTrainer
@@ -210,11 +211,12 @@ import os
 import time
 
 
-_BENCHMARK_RUN_ID = os.environ.get("BENCHMARK_RUN_ID") or os.environ.get("FCGCN_RUN_ID") or time.strftime("%Y%m%d_%H%M%S")
-
-
 def _benchmark_run_id():
-    return _BENCHMARK_RUN_ID
+    run_id = os.environ.get("BENCHMARK_RUN_ID") or os.environ.get("FCGCN_RUN_ID")
+    if not run_id:
+        run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    os.environ["BENCHMARK_RUN_ID"] = run_id
+    return run_id
 
 
 def _float_or_zero(value):
@@ -646,6 +648,8 @@ def _log_experiment_results_with_lock(
             write_benchmark_sample_summary(file_path)
         print(f"CSV result saved to: {file_path}")
     except Exception as e:
+        if kwargs.get("raise_on_error", False):
+            raise
         print(f"CSV result write failed: {e}")
 
 
@@ -655,21 +659,9 @@ log_experiment_results = _log_experiment_results_with_lock
 def _restore_best_checkpoint_for_prediction(trainer, model, device, rank=None):
     """Load the validation-best checkpoint before final test prediction."""
     state = getattr(trainer, "state", None)
-    train_args = getattr(trainer, "args", None) or getattr(trainer, "training_args", None)
     best_checkpoint = getattr(state, "best_model_checkpoint", None) if state is not None else None
     best_metric = getattr(state, "best_metric", None) if state is not None else None
 
-    if not best_checkpoint and state is not None and train_args is not None:
-        eval_rows = [
-            row for row in getattr(state, "log_history", [])
-            if "eval_mae" in row and row.get("step") is not None
-        ]
-        if eval_rows:
-            best_row = min(eval_rows, key=lambda row: float(row["eval_mae"]))
-            best_checkpoint = os.path.join(train_args.output_dir, f"checkpoint-{int(best_row['step'])}")
-            best_metric = best_row.get("eval_mae")
-            state.best_model_checkpoint = best_checkpoint
-            state.best_metric = best_metric
 
     rank_prefix = f"Rank {rank}: " if rank is not None else ""
     if not best_checkpoint:
@@ -679,6 +671,13 @@ def _restore_best_checkpoint_for_prediction(trainer, model, device, rank=None):
         print(f"{rank_prefix}[BestCheckpoint] checkpoint path not found: {best_checkpoint}; using current model.", flush=True)
         return False
 
+    checkpoint_dir = Path(best_checkpoint)
+    weight_files = ("pytorch_model.bin", "model.safetensors",
+                    "pytorch_model.bin.index.json", "model.safetensors.index.json")
+    if not any((checkpoint_dir / name).is_file() for name in weight_files):
+        print(f"{rank_prefix}[BestCheckpoint] no weights found in {best_checkpoint}.", flush=True)
+        return False
+
     try:
         load_best = getattr(trainer, "_load_best_model", None)
         if callable(load_best):
@@ -686,7 +685,7 @@ def _restore_best_checkpoint_for_prediction(trainer, model, device, rank=None):
             model.to(device)
             print(
                 f"{rank_prefix}[BestCheckpoint] restored via Trainer: {best_checkpoint} "
-                f"(best_eval_mae_norm={best_metric})",
+                f"(selection_metric={best_metric})",
                 flush=True,
             )
             return True
@@ -716,7 +715,7 @@ def _restore_best_checkpoint_for_prediction(trainer, model, device, rank=None):
             trainer.model = model
         print(
             f"{rank_prefix}[BestCheckpoint] restored state_dict: {best_checkpoint} "
-            f"(best_eval_mae_norm={best_metric})",
+            f"(selection_metric={best_metric})",
             flush=True,
         )
         return True
@@ -786,13 +785,17 @@ def _initialize_partition(ctx: Context):
     return True
 
 
-def get_setting(ctx: Context):
-    if not args.node_clients:
-        _initialize_partition(ctx)
-    return _get_setting_legacy(ctx)
+def get_setting(ctx: Context, *, full_graph=False):
+    if full_graph:
+        if ctx.rank != 0 or args.num_clients != 1 or len(args.nodes_per) != 1:
+            raise ValueError("Full-graph setup requires one node group on rank 0.")
+    else:
+        if not args.node_clients:
+            _initialize_partition(ctx)
+    return _get_setting_legacy(ctx, full_graph=full_graph)
 
 
-def _get_setting_legacy(ctx: Context):
+def _get_setting_legacy(ctx: Context, *, full_graph=False):
     
 
     # ================= [开始修改：全自动切分逻辑] =================
@@ -813,39 +816,39 @@ def _get_setting_legacy(ctx: Context):
             current_total_nodes = val
             break
             
-    try:
-        # 尝试读取预定义的 Metis 切分 (老代码逻辑)
-        split_var_name = f"{args.dataset_name}FLOW_{args.num_clients}p_metis"
-        if not args.node_clients:
-            args.nodes_per = eval(split_var_name)
+    if not full_graph:
+        try:
+            # 尝试读取预定义的 Metis 切分 (老代码逻辑)
+            split_var_name = f"{args.dataset_name}FLOW_{args.num_clients}p_metis"
+            if not args.node_clients:
+                args.nodes_per = eval(split_var_name)
         
-    except (NameError, SyntaxError):
-        if any(grid_name in args.dataset_name for grid_name in ['TaxiBJ', 'TaxiNYC', 'BikeNYC']):
-            H, W = grid_hw_for_dataset(args.dataset_name)
-            if ctx.rank == 0:
-                print(
-                    f"Rank {ctx.rank}: using rectangular grid split for {args.dataset_name} "
-                    f"({H}x{W}, num_clients={args.num_clients})..."
-                )
-            args.nodes_per = grid_rectangular_split(args.dataset_name, args.num_clients)
+        except (NameError, SyntaxError):
+            if any(grid_name in args.dataset_name for grid_name in ['TaxiBJ', 'TaxiNYC', 'BikeNYC']):
+                H, W = grid_hw_for_dataset(args.dataset_name)
+                if ctx.rank == 0:
+                    print(
+                        f"Rank {ctx.rank}: using rectangular grid split for {args.dataset_name} "
+                        f"({H}x{W}, num_clients={args.num_clients})..."
+                    )
+                args.nodes_per = grid_rectangular_split(args.dataset_name, args.num_clients)
 
-        elif current_total_nodes > 0:
-            if ctx.rank == 0: 
-                print(f"Rank {ctx.rank}: 正在执行【自动均匀切分】...")
-            quotient, remainder = divmod(current_total_nodes, args.num_clients)
-            nodes_per = []
-            start_idx = 0
-            for i in range(args.num_clients):
-                count = quotient + (1 if i < remainder else 0)
-                nodes_per.append(list(range(start_idx, start_idx + count)))
-                start_idx += count
-            args.nodes_per = nodes_per
+            elif current_total_nodes > 0:
+                if ctx.rank == 0: 
+                    print(f"Rank {ctx.rank}: 正在执行【自动均匀切分】...")
+                quotient, remainder = divmod(current_total_nodes, args.num_clients)
+                nodes_per = []
+                start_idx = 0
+                for i in range(args.num_clients):
+                    count = quotient + (1 if i < remainder else 0)
+                    nodes_per.append(list(range(start_idx, start_idx + count)))
+                    start_idx += count
+                args.nodes_per = nodes_per
             
-        else:
-            # 如果连总节点数都不知道，那就真的没办法了
-            raise ValueError(f"严重错误：不知道数据集 {args.dataset_name} 有多少个节点！请在 fate_main.py 的 total_nodes_map 里补充配置。")
-            
-    # ================= [修改结束] =================
+            else:
+                # 如果连总节点数都不知道，那就真的没办法了
+                raise ValueError(f"严重错误：不知道数据集 {args.dataset_name} 有多少个节点！请在 fate_main.py 的 total_nodes_map 里补充配置。")
+
     max_num_nodes_global = max([len(nodes) for nodes in args.nodes_per])
 
     
@@ -1810,7 +1813,6 @@ def _get_setting_legacy(ctx: Context):
 
     optimizer = torch.optim.Adam(params=model.parameters(), lr=args.lr, weight_decay=args.wd)
     lr_scheduler = None
-    use_cpu = args.device == 'cpu'
 
    
     if args.model == 'REFOL':
@@ -1831,6 +1833,7 @@ def _get_setting_legacy(ctx: Context):
             lr_scheduler_type="constant" if args.benchmark_fixed_lr else "linear",
             save_total_limit=2,
             num_train_epochs=args.epochs,
+            seed=args.seed,
             evaluation_strategy="epoch",
             # FATE's native FedAVG trainer performs its epoch-level protocol
             # bookkeeping through this cadence.  Keep it for UFCL, but lower
@@ -1889,6 +1892,37 @@ def _get_setting_legacy(ctx: Context):
     return train_set, val_set, test_set, model, optimizer, loss, lr_scheduler, train_args, fed_arg, scaler, args
 
 
+class FedAvgRoundCallback(TrainerCallback):
+    def __init__(self, trainer, stopper):
+        self.trainer = trainer
+        self.stopper = stopper
+        self.round = 0
+        self.best_round = 0
+        self.stopped_early = False
+
+    def on_epoch_end(self, args, state, control, **kwargs):
+        # The FATE callback has already aggregated when this epoch ends a round.
+        completed = self.trainer.aggregation_checker.model_aggregation_count
+        if completed == self.round:
+            control.should_log = False
+            control.should_evaluate = False
+            control.should_save = False
+        self.round = completed
+        return control
+
+    def on_evaluate(self, args, state, control, metrics, **kwargs):
+        is_best, should_stop = self.stopper.check_and_sync(metrics["eval_mae"])
+        if is_best:
+            self.best_round = self.round
+        # HF retains the checkpoint when this globally selected round changes.
+        metrics["eval_federated_best_round"] = self.best_round
+        if should_stop:
+            self.stopped_early = True
+            control.should_training_stop = True
+            print(f"[FedAvg] early stopping at communication round {self.round}", flush=True)
+        return control
+
+
 def train(ctx: Context,
           train_data=None,
           val_data=None,
@@ -1905,7 +1939,6 @@ def train(ctx: Context,
 
     # 早停关键点
     stopper = ExplicitEarlyStopper(ctx, args, patience=50, min_delta=1e-5)
-    phase_flag = {"is_testing": False}
     def metrics(pred):
         # 取出归一化后的数据
         y_true_norm = pred.label_ids
@@ -1933,11 +1966,6 @@ def train(ctx: Context,
         else:
             mape = 0.0
 
-        # 【修改】：如果不是在最后的测试阶段，才去执行早停检测
-        if not phase_flag["is_testing"]:
-            if stopper.check_and_sync(mae):
-                print(f"Rank {ctx.rank}: 🛑 收到全局早停信号，抛出中断异常！")
-                raise EarlyStopSignal("触发早停机制，切断框架死循环")
         return {
             'mae': mae,
             'rmse': rmse,
@@ -1973,6 +2001,11 @@ def train(ctx: Context,
     
     
     if ctx.is_on_guest or ctx.is_on_host:
+        train_args.num_train_epochs = args.epochs * args.local_epochs
+        train_args.metric_for_best_model = "federated_best_round"
+        train_args.greater_is_better = True
+        print(f"[FedAvg] rank={ctx.rank} rounds={args.epochs} local_epochs={args.local_epochs} "
+              f"total_local_epochs={train_args.num_train_epochs}", flush=True)
         if args.model in ('FedGRU', 'FCGCN'):
             client_class = FedGRUFedAVGClient
         elif hasattr(args, 'trainer_mode') and args.trainer_mode == 'ufcl':
@@ -1990,20 +2023,23 @@ def train(ctx: Context,
         trainer.privacy_args = args
         if hasattr(trainer, "trainer"):
             trainer.trainer.privacy_args = args
+        round_callback = FedAvgRoundCallback(trainer, stopper)
+        trainer.add_callback(round_callback)
     else:
         trainer = FedAVGServer(ctx)
 
     # 3. 捕捉异常，让程序“平稳落地”并继续写入你的 benchmark_results.csv
     start_train_time = time.time()
-
-    try:
-        trainer.train()
-    except EarlyStopSignal:
-        print(f"Rank {ctx.rank}: 🎉 成功穿透黑盒跳出训练循环！准备写入测试评估数据...")
+    trainer.train()
 
     # The FATE server owns aggregation only and has no Trainer.state.
     if ctx.is_on_arbiter:
         return
+
+    stopped_early = round_callback.stopped_early
+    completed_rounds = trainer.aggregation_checker.model_aggregation_count
+    print(f"[FedAvg] rank={ctx.rank} completed_rounds={completed_rounds} "
+          f"local_epochs_trained={trainer.state.epoch}", flush=True)
 
     
     actual_train_time = time.time() - start_train_time
@@ -2027,12 +2063,12 @@ def train(ctx: Context,
         eval_mapes = [d["eval_mape"] for d in trainer.state.log_history if "eval_mape" in d]
         
         if eval_maes and eval_rmses:
-            best_mae = min(eval_maes)
-            # Python 列表索引是从 0 开始的，所以真实的轮次要 +1
-            best_epoch_idx = eval_maes.index(best_mae) 
-            best_epoch = best_epoch_idx + 1  # <--- 这就是你要的 best_epoch
-            
-            acc_mae = round(best_mae, 4)
+            best_epoch = round_callback.best_round
+            if best_epoch < 1 or trainer.state.best_metric != best_epoch:
+                raise RuntimeError(f"FedAvg rank {ctx.rank} has no checkpoint for global best round {best_epoch}")
+            best_epoch_idx = best_epoch - 1
+            print(f"[BestRound] rank={ctx.rank} selected={best_epoch}", flush=True)
+            acc_mae = round(eval_maes[best_epoch_idx], 4)
             acc_rmse = round(eval_rmses[best_epoch_idx], 4)
             acc_mse = round(eval_mses[best_epoch_idx], 4) if eval_mses else 0.0
             acc_mape = round(eval_mapes[best_epoch_idx], 4) if eval_mapes else 0.0
@@ -2055,8 +2091,8 @@ def train(ctx: Context,
             acc_mape_elements = ""
 
             if test_data is not None:
-                _restore_best_checkpoint_for_prediction(trainer, model, args.device, rank=ctx.rank)
-                phase_flag["is_testing"] = True
+                if not _restore_best_checkpoint_for_prediction(trainer, model, args.device, rank=ctx.rank):
+                    raise RuntimeError(f"FedAvg rank {ctx.rank} could not restore round {best_epoch}")
                 test_output = trainer.predict(test_data)
                 sample_stats = prediction_metric_sums(test_output)
                 acc_elements = sample_stats["elements"]
@@ -2124,11 +2160,10 @@ def train(ctx: Context,
 
             eff_test_time = round(time.time() - start_test_time, 4)
             
-            actual_epochs_ran = int(trainer.state.epoch) if trainer.state.epoch is not None else args.epochs
-            eff_train_round = actual_epochs_ran 
-            
-            model_comm_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-            eff_comm_size_mb = round((model_comm_params * 4 * 2 * actual_epochs_ran) / (1024 * 1024), 4)
+            eff_train_round = completed_rounds
+
+            model_comm_bytes = sum(p.numel() * p.element_size() for p in model.parameters() if p.requires_grad)
+            eff_comm_size_mb = round(model_comm_bytes * 2 * completed_rounds / (1024 * 1024), 4)
           
             
             # (6) FLOPs (浮点运算次数) 
@@ -2174,9 +2209,12 @@ def train(ctx: Context,
                 acc_abs_error_sum=acc_abs_error_sum,
                 acc_sq_error_sum=acc_sq_error_sum,
                 acc_mape_error_sum=acc_mape_error_sum,
-                acc_mape_elements=acc_mape_elements
+                acc_mape_elements=acc_mape_elements,
+                raise_on_error=stopped_early,
             )
             print(f"🎉 Client {ctx.rank} ({args.model} - {args.feature_type}) 实验完成！")
+        elif stopped_early:
+            raise RuntimeError(f"FedAvg rank {ctx.rank} has no validation metrics after early stopping")
 
     # print(ctx.rank)
     #
@@ -2187,8 +2225,8 @@ def train(ctx: Context,
     #     plt.show()
     # train_end_time = time.time()
     if ctx.is_on_guest:
-        train_loss_record = [d["loss"] * scaler.metrics_coef for d in trainer.state.log_history[:-1:2]]
-        eval_mae_record = [d["eval_mae"] * scaler.metrics_coef for d in trainer.state.log_history[1:-1:2]]
+        train_loss_record = [d["loss"] * scaler.metrics_coef for d in trainer.state.log_history if "loss" in d]
+        eval_mae_record = [d["eval_mae"] * scaler.metrics_coef for d in trainer.state.log_history if "eval_mae" in d]
         # eval_rmse_record = [d["eval_rmse"] * scaler.metrics_coef for d in trainer.state.log_history[1:-1:2]]
         #
         #
@@ -2422,7 +2460,10 @@ def train(ctx: Context,
         # plt.plot(list(range(1, len(eval_rmse_record) + 1)), eval_rmse_record, label="eval_rmse")
         plt.legend()
         # plt.show()
-        print("Guest 节点：数据与日志已保存，等待各方正常退出。", flush=True)
+        print("Guest 节点：数据与日志已保存，等待各方退出。", flush=True)
+
+    if stopped_early:
+        raise FedAvgEarlyStopComplete()
 
     return trainer
 
@@ -2431,7 +2472,6 @@ def train_fedgtp(ctx):
 
     print(f"Rank {ctx.rank}: [FedGTP] Starting Patched Federated Training (Debug + Safe EarlyStop + Safe Exit).", flush=True)
 
-    VAL_EVERY = 5
 
     # ===== 调试开关 =====
     COMM_DEBUG = True          # True: 打印通信日志
@@ -2594,7 +2634,6 @@ def train_fedgtp(ctx):
         # =========================
         for global_epoch in range(args.epochs):
             actual_global_epochs = global_epoch + 1
-            do_val = ((global_epoch + 1) % VAL_EVERY == 0) or (global_epoch == args.epochs - 1)
 
             # -----------------------------------------
             # 1.1 每轮开始：客户端加载上一轮全局共享参数
@@ -2749,91 +2788,90 @@ def train_fedgtp(ctx):
                 _log(f"[FedGTP Server] broadcast global_weights_{global_epoch}")
 
             # -----------------------------------------
-            # 1.4 低频验证 + 安全早停（arbiter 参与）
+            # 1.4 每轮验证与早停（arbiter 参与）
             # -----------------------------------------
-            if do_val:
-                actual_val_rounds += 1
+            actual_val_rounds += 1
 
-                if not ctx.is_on_arbiter:
-                    model.eval()
-                    val_mae_norm, val_rmse_norm = 0.0, 0.0
-                    actual_elements = 0
-                    val_start_time = time.time()
+            if not ctx.is_on_arbiter:
+                model.eval()
+                val_mae_norm, val_rmse_norm = 0.0, 0.0
+                actual_elements = 0
+                val_start_time = time.time()
 
-                    val_comm_hook = _make_client_comm_hook("VAL")
+                val_comm_hook = _make_client_comm_hook("VAL")
 
-                    with torch.no_grad():
-                        for i, (x, y) in enumerate(val_loader):
-                            if i >= VAL_STEPS_PER_EPOCH:
-                                break
+                with torch.no_grad():
+                    for i, (x, y) in enumerate(val_loader):
+                        if i >= VAL_STEPS_PER_EPOCH:
+                            break
 
-                            x = x.to(args.device, non_blocking=True)
-                            y = y.to(args.device, non_blocking=True)
+                        x = x.to(args.device, non_blocking=True)
+                        y = y.to(args.device, non_blocking=True)
 
-                            batch_tag = f"ge{global_epoch}_val_{i}"
-                            pred = model(x, comm_hook=val_comm_hook, batch_tag=batch_tag)
-
-                            if y.dim() == 4 and y.shape[-1] == 1:
-                                y = y.squeeze(-1)
-                            if pred.dim() == 4 and pred.shape[-1] == 1:
-                                pred = pred.squeeze(-1)
-                            if pred.shape != y.shape:
-                                if pred.dim() == 3 and y.dim() == 3 and pred.shape[1] == y.shape[2] and pred.shape[2] == y.shape[1]:
-                                    pred = pred.transpose(1, 2)
-                                else:
-                                    pred = pred.reshape_as(y)
-
-                            diff = pred - y
-                            val_mae_norm += diff.abs().sum().item()
-                            val_rmse_norm += (diff ** 2).sum().item()
-                            actual_elements += y.numel()
-
-                    total_val_time += (time.time() - val_start_time)
-
-                    final_val_mae_norm = val_mae_norm / actual_elements
-                    final_val_rmse_norm = math.sqrt(val_rmse_norm / actual_elements)
-
-                    _log(
-                        f"   ---> [验证结果(归一化)] Client {ctx.rank} Global Epoch {global_epoch} "
-                        f"| MAE: {final_val_mae_norm:.4f} | RMSE: {final_val_rmse_norm:.4f}"
-                    )
-
-                    if final_val_mae_norm < best_norm_mae:
-                        best_norm_mae = final_val_mae_norm
-                        best_epoch = global_epoch
-                        best_model_wts = copy.deepcopy(model.state_dict())
-
-                    # ===== 关键修复：早停通过 arbiter 同步 =====
-                    _, should_stop_training = federated_early_stopping(
-                        ctx,
-                        actual_val_rounds,
-                        local_metric=final_val_mae_norm
-                    )
-
-                    if should_stop_training:
-                        _log(f"Rank {ctx.rank}: [FedGTP] 收到 arbiter 同步的全局早停信号，准备安全结束训练。")
-
-                else:
-                    for i in range(VAL_STEPS_PER_EPOCH):
                         batch_tag = f"ge{global_epoch}_val_{i}"
-                        for c in range(NUM_COMM_PER_BATCH):
-                            tag = f"{batch_tag}_c{c}"
-                            _server_sum_eh_for_tag(tag, "VAL")
+                        pred = model(x, comm_hook=val_comm_hook, batch_tag=batch_tag)
 
-                    # ===== 关键修复：arbiter 也参与早停 =====
-                    _, should_stop_training = federated_early_stopping(
-                        ctx,
-                        actual_val_rounds,
-                        global_es=global_es
-                    )
+                        if y.dim() == 4 and y.shape[-1] == 1:
+                            y = y.squeeze(-1)
+                        if pred.dim() == 4 and pred.shape[-1] == 1:
+                            pred = pred.squeeze(-1)
+                        if pred.shape != y.shape:
+                            if pred.dim() == 3 and y.dim() == 3 and pred.shape[1] == y.shape[2] and pred.shape[2] == y.shape[1]:
+                                pred = pred.transpose(1, 2)
+                            else:
+                                pred = pred.reshape_as(y)
 
-                    if should_stop_training:
-                        _log("[FedGTP Server] 触发全局早停，arbiter 将与各客户端一起安全结束训练。")
+                        diff = pred - y
+                        val_mae_norm += diff.abs().sum().item()
+                        val_rmse_norm += (diff ** 2).sum().item()
+                        actual_elements += y.numel()
+
+                total_val_time += (time.time() - val_start_time)
+
+                final_val_mae_norm = val_mae_norm / actual_elements
+                final_val_rmse_norm = math.sqrt(val_rmse_norm / actual_elements)
+
+                _log(
+                    f"   ---> [验证结果(归一化)] Client {ctx.rank} Global Epoch {global_epoch} "
+                    f"| MAE: {final_val_mae_norm:.4f} | RMSE: {final_val_rmse_norm:.4f}"
+                )
+
+
+                # ===== 关键修复：早停通过 arbiter 同步 =====
+                is_best, should_stop_training = federated_early_stopping(
+                    ctx,
+                    actual_val_rounds,
+                    local_metric=final_val_mae_norm
+                )
+                if is_best:
+                    best_norm_mae = final_val_mae_norm
+                    best_epoch = global_epoch
+                    best_model_wts = copy.deepcopy(model.state_dict())
 
                 if should_stop_training:
-                    break
+                    _log(f"Rank {ctx.rank}: [FedGTP] 收到 arbiter 同步的全局早停信号，准备安全结束训练。")
 
-        # for global_epoch 结束
+            else:
+                for i in range(VAL_STEPS_PER_EPOCH):
+                    batch_tag = f"ge{global_epoch}_val_{i}"
+                    for c in range(NUM_COMM_PER_BATCH):
+                        tag = f"{batch_tag}_c{c}"
+                        _server_sum_eh_for_tag(tag, "VAL")
+
+                # ===== 关键修复：arbiter 也参与早停 =====
+                is_best, should_stop_training = federated_early_stopping(
+                    ctx,
+                    actual_val_rounds,
+                    global_es=global_es
+                )
+
+                if should_stop_training:
+                    _log("[FedGTP Server] 触发全局早停，arbiter 将与各客户端一起安全结束训练。")
+
+            if should_stop_training:
+                break
+
+    # for global_epoch 结束
 
     except Exception as e:
         _log(f"Rank {ctx.rank}: [FedGTP] 运行异常: {e}")
@@ -3001,7 +3039,6 @@ def train_fedgtp(ctx):
     if is_he and str(getattr(args, "he_backend", "auto")).lower() not in ("auto", "he_sa"):
         raise ValueError("FedGTP HE requires --he_backend he_sa.")
 
-    VAL_EVERY = 5
     actual_global_epochs = 0
     actual_val_rounds = 0
     should_stop_training = False
@@ -3245,7 +3282,6 @@ def train_fedgtp(ctx):
         # =========================
         for global_epoch in range(args.epochs):
             actual_global_epochs = global_epoch + 1
-            do_val = ((global_epoch + 1) % VAL_EVERY == 0) or (global_epoch == args.epochs - 1)
 
             # -----------------------------------------
             # 1.1 每轮开始：客户端加载上一轮全局共享参数
@@ -3463,88 +3499,87 @@ def train_fedgtp(ctx):
                 ctx.hosts.put(f"global_weights_{global_epoch}", [global_weights] * (len(all_payloads) - 1))
 
             # -----------------------------------------
-            # 1.4 低频验证 + 安全早停
+            # 1.4 每轮验证与早停
             # -----------------------------------------
-            if do_val:
-                actual_val_rounds += 1
+            actual_val_rounds += 1
 
-                if not ctx.is_on_arbiter:
-                    model.eval()
-                    val_mae_norm, val_rmse_norm = 0.0, 0.0
-                    actual_elements = 0
-                    val_start_time = time.time()
+            if not ctx.is_on_arbiter:
+                model.eval()
+                val_mae_norm, val_rmse_norm = 0.0, 0.0
+                actual_elements = 0
+                val_start_time = time.time()
 
-                    val_comm_hook = _make_client_comm_hook()
+                val_comm_hook = _make_client_comm_hook()
 
-                    with torch.no_grad():
-                        for i, (x, y) in enumerate(val_loader):
-                            if i >= VAL_STEPS_PER_EPOCH:
-                                break
+                with torch.no_grad():
+                    for i, (x, y) in enumerate(val_loader):
+                        if i >= VAL_STEPS_PER_EPOCH:
+                            break
 
-                            x = x.to(args.device, non_blocking=True)
-                            y = y.to(args.device, non_blocking=True)
+                        x = x.to(args.device, non_blocking=True)
+                        y = y.to(args.device, non_blocking=True)
 
-                            batch_tag = f"ge{global_epoch}_val_{i}"
-                            pred = model(x, comm_hook=val_comm_hook, batch_tag=batch_tag)
-
-                            if y.dim() == 4 and y.shape[-1] == 1:
-                                y = y.squeeze(-1)
-                            if pred.dim() == 4 and pred.shape[-1] == 1:
-                                pred = pred.squeeze(-1)
-                            if pred.shape != y.shape:
-                                if pred.dim() == 3 and y.dim() == 3 and pred.shape[1] == y.shape[2] and pred.shape[2] == y.shape[1]:
-                                    pred = pred.transpose(1, 2)
-                                else:
-                                    pred = pred.reshape_as(y)
-
-                            diff = pred - y
-                            val_mae_norm += diff.abs().sum().item()
-                            val_rmse_norm += (diff ** 2).sum().item()
-                            actual_elements += y.numel()
-
-                    total_val_time += (time.time() - val_start_time)
-
-                    final_val_mae_norm = val_mae_norm / actual_elements
-                    final_val_rmse_norm = math.sqrt(val_rmse_norm / actual_elements)
-
-                    print(
-                        f"   ---> [验证结果(归一化)] Client {ctx.rank} Global Epoch {global_epoch} "
-                        f"| MAE: {final_val_mae_norm:.4f} | RMSE: {final_val_rmse_norm:.4f}",
-                        flush=True
-                    )
-
-                    if final_val_mae_norm < best_norm_mae:
-                        best_norm_mae = final_val_mae_norm
-                        best_epoch = global_epoch
-                        best_model_wts = copy.deepcopy(model.state_dict())
-
-                    _, should_stop_training = federated_early_stopping(
-                        ctx,
-                        actual_val_rounds,
-                        local_metric=final_val_mae_norm
-                    )
-
-                    if should_stop_training:
-                        print(f"Rank {ctx.rank}: [FedGTP] 收到全局早停信号。", flush=True)
-
-                else:
-                    for i in range(VAL_STEPS_PER_EPOCH):
                         batch_tag = f"ge{global_epoch}_val_{i}"
-                        for c in range(NUM_COMM_PER_BATCH):
-                            tag = f"{batch_tag}_c{c}"
-                            _server_sum_eh_for_tag(tag)
+                        pred = model(x, comm_hook=val_comm_hook, batch_tag=batch_tag)
 
-                    _, should_stop_training = federated_early_stopping(
-                        ctx,
-                        actual_val_rounds,
-                        global_es=global_es
-                    )
+                        if y.dim() == 4 and y.shape[-1] == 1:
+                            y = y.squeeze(-1)
+                        if pred.dim() == 4 and pred.shape[-1] == 1:
+                            pred = pred.squeeze(-1)
+                        if pred.shape != y.shape:
+                            if pred.dim() == 3 and y.dim() == 3 and pred.shape[1] == y.shape[2] and pred.shape[2] == y.shape[1]:
+                                pred = pred.transpose(1, 2)
+                            else:
+                                pred = pred.reshape_as(y)
 
-                    if should_stop_training and ctx.rank == args.num_clients:
-                        print("[FedGTP Server] 触发全局早停。", flush=True)
+                        diff = pred - y
+                        val_mae_norm += diff.abs().sum().item()
+                        val_rmse_norm += (diff ** 2).sum().item()
+                        actual_elements += y.numel()
+
+                total_val_time += (time.time() - val_start_time)
+
+                final_val_mae_norm = val_mae_norm / actual_elements
+                final_val_rmse_norm = math.sqrt(val_rmse_norm / actual_elements)
+
+                print(
+                    f"   ---> [验证结果(归一化)] Client {ctx.rank} Global Epoch {global_epoch} "
+                    f"| MAE: {final_val_mae_norm:.4f} | RMSE: {final_val_rmse_norm:.4f}",
+                    flush=True
+                )
+
+
+                is_best, should_stop_training = federated_early_stopping(
+                    ctx,
+                    actual_val_rounds,
+                    local_metric=final_val_mae_norm
+                )
+                if is_best:
+                    best_norm_mae = final_val_mae_norm
+                    best_epoch = global_epoch
+                    best_model_wts = copy.deepcopy(model.state_dict())
 
                 if should_stop_training:
-                    break
+                    print(f"Rank {ctx.rank}: [FedGTP] 收到全局早停信号。", flush=True)
+
+            else:
+                for i in range(VAL_STEPS_PER_EPOCH):
+                    batch_tag = f"ge{global_epoch}_val_{i}"
+                    for c in range(NUM_COMM_PER_BATCH):
+                        tag = f"{batch_tag}_c{c}"
+                        _server_sum_eh_for_tag(tag)
+
+                is_best, should_stop_training = federated_early_stopping(
+                    ctx,
+                    actual_val_rounds,
+                    global_es=global_es
+                )
+
+                if should_stop_training and ctx.rank == args.num_clients:
+                    print("[FedGTP Server] 触发全局早停。", flush=True)
+
+            if should_stop_training:
+                break
 
     except Exception as e:
         print(f"Rank {ctx.rank}: [FedGTP] 运行异常: {e}", flush=True)
@@ -3954,7 +3989,7 @@ def train_fedmetro_fixed(ctx):
                 "elements": element_count,
                 "abs_error_sum": mae_sum,
                 "sq_error_sum": sq_sum,
-                "mape_error_sum": mape_sum,
+                "mape_error_sum": mape_sum * 100.0,
                 "mape_elements": mape_count,
             }
     else:
@@ -4081,12 +4116,12 @@ def train_fedmetro_fixed(ctx):
 
                 print(f"   ---> [FedMetro federated val] Client {ctx.rank} Epoch {epoch} | MAE: {final_val_mae_norm:.4f} | RMSE: {final_val_rmse_norm:.4f}")
 
-                if final_val_mae_norm < best_norm_mae:
+
+                is_best, should_stop = stopper.check_and_sync(float(final_val_mae_norm))
+                if is_best:
                     best_norm_mae = final_val_mae_norm
                     best_epoch = epoch
                     best_model_wts = copy.deepcopy(model.state_dict())
-
-                should_stop = stopper.check_and_sync(float(final_val_mae_norm))
                 if ctx.is_on_guest:
                     ctx.arbiter.put(f"fedmetro_stop_{epoch}", bool(should_stop))
                 if should_stop:
@@ -6422,20 +6457,19 @@ def train_fedgode(ctx):
                 # 【约束 2】验证日志打印归一化数据
                 print(f"   ---> [验证结果(归一化)] Client {ctx.rank} Epoch {epoch} | Norm MAE: {norm_mae:.4f} | Norm RMSE: {norm_rmse:.4f}")
                 
-                if norm_mae < best_norm_mae:
-                    best_norm_mae = norm_mae
-                    best_epoch = epoch
-                    best_model_wts = copy.deepcopy(model.state_dict())
                 
                 # 更新实际运行轮数
                 actual_epochs = epoch + 1
                 
                 # 调用早停器
-                if node_stopper:
-                    should_stop = node_stopper.step(epoch, norm_mae)
-                else:
-                    should_stop = stopper.check_and_sync(norm_mae)
-                    ctx.arbiter.put(f"fedgode_stop_{epoch}", bool(should_stop))
+                is_best, should_stop = (node_stopper.step(epoch, norm_mae) if node_stopper
+                                        else stopper.check_and_sync(norm_mae))
+                if not node_stopper:
+                    ctx.arbiter.put(f"fedgode_stop_{epoch}", should_stop)
+                if is_best:
+                    best_norm_mae = norm_mae
+                    best_epoch = epoch
+                    best_model_wts = copy.deepcopy(model.state_dict())
                 if should_stop:
                     print(f"Rank {ctx.rank}: 🛑 收到全局早停信号，在第 {actual_epochs} 轮跳出！")
                     raise EarlyStopSignal("触发早停")
@@ -6512,7 +6546,7 @@ def train_fedgode(ctx):
                 # decision here, after this round's aggregation, so an early
                 # stop prevents the *next* round without blocking this one.
                 if node_stopper:
-                    if node_stopper.step(epoch):
+                    if node_stopper.step(epoch, return_best=True)[1]:
                         break
                     continue
                 stop_guest = bool(ctx.guest.get(f"fedgode_stop_{epoch}"))
@@ -6585,7 +6619,7 @@ def train_fedgode(ctx):
             
         if args.node_clients:
             return (best_epoch, acc_mae, acc_rmse, acc_mape, test_elements,
-                    test_mae, test_rmse, test_mape, valid_mape_count,
+                    test_mae, test_rmse, test_mape * 100.0, valid_mape_count,
                     total_train_time, total_val_time / max(actual_epochs, 1),
                     eff_test_time, eff_comm_mb, actual_epochs, eff_flops)
 
@@ -6805,8 +6839,6 @@ def train_sfl(ctx):
         print("[SFL Server] Starting SFL aggregation with sparse structure learning...")
 
         for epoch in range(args.epochs):
-            if node_stopper and node_stopper.step(epoch):
-                break
             if (
                 str(getattr(args, "protection", "plain")).lower() == "dp"
                 and sfl_dp_clip is None
@@ -6840,6 +6872,10 @@ def train_sfl(ctx):
             ctx.guest.put(f"u_{epoch}", all_u[0])
             ctx.hosts.put(f"w_{epoch}", global_w)
             ctx.hosts.put(f"u_{epoch}", all_u[1:])
+            should_stop = (node_stopper.step(epoch, return_best=True)[1] if node_stopper
+                           else ctx.guest.get(f"sfl_stop_{epoch}"))
+            if should_stop:
+                break
             continue
             
             # --- 1. 参数扁平化 (Flattening) ---
@@ -6924,19 +6960,10 @@ def train_sfl(ctx):
         actual_epochs = 0
         stopper = ExplicitEarlyStopper(ctx, args, patience=50, min_delta=1e-4)
 
+        global_w, personalized_u = None, None
         try:
             for epoch in range(args.epochs):
                 lambda_t = sfl_lambda if epoch > 0 else 0.0
-                if epoch > 0:
-                    global_w_cpu = record_he_ttp_downlink(args, ctx.arbiter.get(f"w_{epoch-1}"))
-                    u_data_cpu = record_he_ttp_downlink(args, ctx.arbiter.get(f"u_{epoch-1}"))
-                    
-                    personalized_u_cpu = u_data_cpu[ctx.rank - 1] if isinstance(u_data_cpu, list) else u_data_cpu
-                    global_w = {k: v.to(args.device) for k, v in global_w_cpu.items()}
-                    personalized_u = {k: v.to(args.device) for k, v in personalized_u_cpu.items()}
-                else:
-                    global_w, personalized_u = None, None
-
                 # --- 本地双重正则化训练 ---
                 model.train()
                 epoch_loss = 0.0
@@ -6980,45 +7007,6 @@ def train_sfl(ctx):
                     f"| Reg: {epoch_reg/len(train_loader):.4f} | lambda={lambda_t:.4f}"
                 )
                 
-                # --- 验证早停（严谨的归一化指标） ---
-                model.eval()
-                val_start = time.time()
-                val_mae, val_rmse = 0.0, 0.0
-                total_val_elements = 0
-                
-                with torch.no_grad():
-                    for x_val, y_val in val_loader:
-                        x_val, y_val = x_val.to(args.device), y_val.to(args.device)
-                        outputs = model(x_val)
-                        pred_val = outputs[0] if isinstance(outputs, tuple) else outputs
-                        
-                        if y_val.dim() == 4 and y_val.shape[-1] == 1: y_val = y_val.squeeze(-1)
-                        if pred_val.dim() == 4 and pred_val.shape[-1] == 1: pred_val = pred_val.squeeze(-1)
-                        if pred_val.shape != y_val.shape:
-                            pred_val = pred_val.transpose(1, 2) if pred_val.dim() == 3 and y_val.dim() == 3 and pred_val.shape[1] == y_val.shape[2] else pred_val.reshape_as(y_val)
-                        
-                        y_cpu, pred_cpu = y_val.cpu().numpy(), pred_val.cpu().numpy()
-                        val_mae += np.sum(np.abs(y_cpu - pred_cpu))
-                        val_rmse += np.sum((y_cpu - pred_cpu) ** 2)
-                        total_val_elements += y_val.numel()
-
-                norm_val_mae = val_mae / total_val_elements
-                norm_val_rmse = math.sqrt(val_rmse / total_val_elements)
-                total_val_time += (time.time() - val_start)
-                
-                print(f"   ---> [SFL 验证结果] Client {ctx.rank} Epoch {epoch} | Norm MAE: {norm_val_mae:.4f} | Norm RMSE: {norm_val_rmse:.4f}")
-
-                if norm_val_mae < best_norm_mae:
-                    best_norm_mae = norm_val_mae
-                    best_epoch = epoch
-                    best_model_wts = copy.deepcopy(model.state_dict())
-                
-                should_stop = (node_stopper.step(epoch, norm_val_mae) if node_stopper
-                               else stopper.check_and_sync(norm_val_mae))
-                if should_stop:
-                    print(f"Rank {ctx.rank}: 🛑 收到全局早停信号，抛出中断异常！")
-                    raise EarlyStopSignal("触发早停机制")
-
                 local_v = _sfl_param_state(model)
                 if (
                     str(getattr(args, "protection", "plain")).lower() == "dp"
@@ -7049,13 +7037,56 @@ def train_sfl(ctx):
                     protected_arbiter_put(ctx, args, f"v_{epoch}", local_v)
                 else:
                     ctx.arbiter.put(f"v_{epoch}", local_v)
-                if node_stopper and epoch + 1 == args.epochs:
-                    ctx.arbiter.get(f"w_{epoch}")
-                    ctx.arbiter.get(f"u_{epoch}")
+                global_w_cpu = record_he_ttp_downlink(args, ctx.arbiter.get(f"w_{epoch}"))
+                u_data_cpu = record_he_ttp_downlink(args, ctx.arbiter.get(f"u_{epoch}"))
+                personalized_u_cpu = u_data_cpu[ctx.rank - 1] if isinstance(u_data_cpu, list) else u_data_cpu
+                global_w = {k: v.to(args.device) for k, v in global_w_cpu.items()}
+                personalized_u = {k: v.to(args.device) for k, v in personalized_u_cpu.items()}
                 actual_epochs = epoch + 1
+
+                # --- 验证早停（严谨的归一化指标） ---
+                model.eval()
+                val_start = time.time()
+                val_mae, val_rmse = 0.0, 0.0
+                total_val_elements = 0
+                
+                with torch.no_grad():
+                    for x_val, y_val in val_loader:
+                        x_val, y_val = x_val.to(args.device), y_val.to(args.device)
+                        outputs = model(x_val)
+                        pred_val = outputs[0] if isinstance(outputs, tuple) else outputs
+                        
+                        if y_val.dim() == 4 and y_val.shape[-1] == 1: y_val = y_val.squeeze(-1)
+                        if pred_val.dim() == 4 and pred_val.shape[-1] == 1: pred_val = pred_val.squeeze(-1)
+                        if pred_val.shape != y_val.shape:
+                            pred_val = pred_val.transpose(1, 2) if pred_val.dim() == 3 and y_val.dim() == 3 and pred_val.shape[1] == y_val.shape[2] else pred_val.reshape_as(y_val)
+                        
+                        y_cpu, pred_cpu = y_val.cpu().numpy(), pred_val.cpu().numpy()
+                        val_mae += np.sum(np.abs(y_cpu - pred_cpu))
+                        val_rmse += np.sum((y_cpu - pred_cpu) ** 2)
+                        total_val_elements += y_val.numel()
+
+                norm_val_mae = val_mae / total_val_elements
+                norm_val_rmse = math.sqrt(val_rmse / total_val_elements)
+                total_val_time += (time.time() - val_start)
+                
+                print(f"   ---> [SFL 验证结果] Client {ctx.rank} Epoch {epoch} | Norm MAE: {norm_val_mae:.4f} | Norm RMSE: {norm_val_rmse:.4f}")
+
+                
+                is_best, should_stop = (node_stopper.step(epoch, norm_val_mae) if node_stopper
+                                        else stopper.check_and_sync(norm_val_mae))
+                if is_best:
+                    best_norm_mae = norm_val_mae
+                    best_epoch = epoch
+                    best_model_wts = copy.deepcopy(model.state_dict())
+                if not node_stopper and ctx.is_on_guest:
+                    ctx.arbiter.put(f"sfl_stop_{epoch}", bool(should_stop))
+                if should_stop:
+                    print(f"Rank {ctx.rank}: 🛑 收到全局早停信号，抛出中断异常！")
+                    raise EarlyStopSignal("触发早停机制")
+
                 
         except EarlyStopSignal:
-            actual_epochs = epoch + 1
             print(f"Rank {ctx.rank}: 🎉 成功穿透黑盒！准备进行最终 Test(反归一化) 并写入 CSV...")
 
         # --- 最终评估与 CSV 写入 (反归一化) ---
@@ -7439,13 +7470,15 @@ def train_fuels(ctx, args=args):
                     f"Norm MAE: {norm_val_mae:.4f} | Norm RMSE: {norm_val_rmse:.4f}"
                 )
 
-                if norm_val_mae < best_norm_mae:
+
+                is_best, should_stop = (node_stopper.step(epoch, norm_val_mae) if node_stopper
+                                        else stopper.check_and_sync(norm_val_mae))
+                if is_best:
                     best_norm_mae = norm_val_mae
                     best_epoch = epoch
                     best_model_wts = copy.deepcopy(model.state_dict())
-
-                should_stop = (node_stopper.step(epoch, norm_val_mae) if node_stopper
-                               else stopper.check_and_sync(norm_val_mae))
+                if not node_stopper and ctx.is_on_guest:
+                    ctx.arbiter.put(f"fuels_stop_{epoch}", bool(should_stop))
                 if should_stop:
                     print(f"Rank {ctx.rank}: 收到全局早停信号，停止训练。")
                     raise EarlyStopSignal("FUELS early stopping triggered")
@@ -7521,7 +7554,9 @@ def train_fuels(ctx, args=args):
                         NR_dict[i] = torch.zeros_like(all_R_n[i])
 
                 print(f"[FUELS Server] Epoch {epoch} | beta={beta.item():.6f}")
-                if node_stopper and node_stopper.step(epoch):
+                should_stop = (node_stopper.step(epoch, return_best=True)[1] if node_stopper
+                               else ctx.guest.get(f"fuels_stop_{epoch}"))
+                if should_stop:
                     break
 
     except EarlyStopSignal:
@@ -7564,7 +7599,7 @@ def train_fuels(ctx, args=args):
 
                 mask = y_real > 0.5
                 if np.sum(mask) > 0:
-                    total_mape_error_sum += float(np.sum(np.abs(diff[mask]) / y_real[mask]))
+                    total_mape_error_sum += float(np.sum(np.abs(diff[mask]) / y_real[mask]) * 100.0)
                     valid_mape_count += np.sum(mask)
 
         acc_mae = total_abs_error_sum / max(total_elements_test, 1)
@@ -7577,10 +7612,10 @@ def train_fuels(ctx, args=args):
         actual_epochs_ran = epoch + 1
         eff_val_time = total_val_time / max(actual_epochs_ran, 1)
 
-        # 通信量：每轮 1 个上传 prototype + 2 个下发 prototype
+        # 每轮上传一个原型，从第二轮开始接收两个原型
         prototype_params_per_round = args.batch_size * getattr(args, 'fuels_dr', 128)
-        comm_params_per_round = 3 * prototype_params_per_round
-        eff_comm_size_mb = (comm_params_per_round * 4 * actual_epochs_ran) / (1024 * 1024)
+        prototype_messages = actual_epochs_ran + 2 * max(actual_epochs_ran - 1, 0)
+        eff_comm_size_mb = 4 * prototype_params_per_round * prototype_messages / (1024 * 1024)
 
         eff_flops = 0.0
         try:
@@ -8127,7 +8162,7 @@ def train_fedstn(ctx):
         acc_mae = round(test_mae / test_elements, 4)
         acc_rmse = round(math.sqrt(test_rmse / test_elements), 4)
         acc_mse = round(acc_rmse ** 2, 4)
-        acc_mape = round((test_mape / valid_test_mape_count) if valid_test_mape_count > 0 else 0.0, 4)
+        acc_mape = round((test_mape / valid_test_mape_count) * 100.0 if valid_test_mape_count > 0 else 0.0, 4)
         synchronize_cuda_for_timing(args.device)
         eff_test_time = round(time.perf_counter() - test_start_t, 4)
         print(
@@ -8233,7 +8268,6 @@ def _run_node_clients(ctx):
         if args.model == "FUELS":
             return train_fuels(logical_ctx, local_args)
         if args.model == "REFOL":
-            init_seed(args.seed)
             setting = None if logical_ctx.is_on_arbiter else get_setting(logical_ctx)
             return train_refol_distributed(logical_ctx, local_args, setting)
         if args.model == "FedOSTC":
@@ -8290,6 +8324,9 @@ def _run_node_clients(ctx):
 
 
 def run(ctx: Context):
+    # FATE starts a fresh interpreter for each physical worker.
+    init_seed(args.seed)
+    print(f"[WorkerSeed] rank={ctx.rank} seed={args.seed} before model construction", flush=True)
     _normalize_model_alias()
     if args.node_clients:
         _run_node_clients(ctx)
@@ -8436,15 +8473,6 @@ def run(ctx: Context):
     
     if args.model == 'REFOL':
         print(f"Running benchmark-adapted Distributed REFOL Mode on Rank {ctx.rank}")
-        # Each FATE rank is a separate process.  Reset its RNG before
-        # get_setting() creates the local GRU (and before the Arbiter creates
-        # AttGCN) so a sigma=0 identity run is a reproducible protocol check.
-        init_seed(args.seed)
-        print(
-            f"[REFOL-Reproducibility] rank={ctx.rank} reset RNG seed={args.seed} "
-            "before REFOL model construction.",
-            flush=True,
-        )
         if ctx.is_on_arbiter:
             train_refol_distributed(ctx, args, setting=None)
         else:
@@ -8828,7 +8856,7 @@ def run(ctx: Context):
                 eff_test_time,
                 comm_params_per_round,
                 actual_stage1_epochs,
-                total_actual_epochs,
+                actual_stage2_epochs,
                 eff_flops,
                 run_finetune,
                 target_rank,
@@ -8858,12 +8886,13 @@ def run(ctx: Context):
                     eff_val_time=round(eff_val_time, 4),
                     eff_test_time=round(eff_test_time, 4),
                     eff_comm_size_mb=eff_comm_size_mb,
-                    eff_train_round=total_actual_epochs,
+                    eff_train_round=actual_stage1_epochs,
                     eff_flops=eff_flops,
 
                     dp_noise=getattr(args, 'dp_noise', 0.0),
                 )
-                print(f"Client {ctx.rank} pFedCTP 实验完成！真实物理指标已成功写入 CSV")
+                print(f"[pFedCTP] rank={ctx.rank} completed_rounds={actual_stage1_epochs} "
+                      f"finetune_epochs={actual_stage2_epochs}; results saved.", flush=True)
             else:
                 print(f"Client {ctx.rank} 不是目标客户端(target_rank={target_rank})，跳过 pFedCTP 结果落盘。")
             
@@ -9139,6 +9168,8 @@ def run(ctx: Context):
         train(ctx, *setting)
 
 if __name__ == "__main__":
+    # Set the ID before spawning so every FATE worker inherits it.
+    _benchmark_run_id()
     if args.benchmark_fixed_lr:
         args.lr = 0.01
         args.stfam_lstm_lr = 0.01
@@ -9167,7 +9198,6 @@ if __name__ == "__main__":
     if args.node_clients:
         from lib.node_client_runtime import initialize
         initialize(args, project_root)
-        os.environ.setdefault("BENCHMARK_RUN_ID", datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
 
     parties = ['guest:10000']
     for i in range(1, args.num_clients):

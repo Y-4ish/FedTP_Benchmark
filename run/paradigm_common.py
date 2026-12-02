@@ -734,9 +734,9 @@ def configure_clients_for_grid_quadrant_sim(dataset_name):
     args.nodes_per = grid_quadrant_split(dataset_name)
 
 
-def get_setting(ctx):
+def get_setting(ctx, *, full_graph=False):
     fate_main = importlib.import_module("fate_main")
-    return fate_main.get_setting(ctx)
+    return fate_main.get_setting(ctx, full_graph=full_graph)
 
 
 def _move_batch(batch, device):
@@ -918,7 +918,7 @@ def test_metrics(model, loader, scaler, device):
             total_elements += y_real.size
             mask = y_real > 0.5
             if np.any(mask):
-                total_mape += (np.abs(diff[mask]) / y_real[mask]).sum()
+                total_mape += (np.abs(diff[mask]) / y_real[mask]).sum() * 100.0
                 total_mape_elements += int(mask.sum())
 
     mae = total_abs / max(total_elements, 1)
@@ -959,7 +959,7 @@ def _metrics_from_loader(model, loader, scaler, device, forward_fn):
             total_elements += y_real.size
             mask = y_real > 0.5
             if np.any(mask):
-                total_mape += (np.abs(diff[mask]) / y_real[mask]).sum()
+                total_mape += (np.abs(diff[mask]) / y_real[mask]).sum() * 100.0
                 total_mape_elements += int(mask.sum())
 
     mse = total_sq / max(total_elements, 1)
@@ -1272,7 +1272,7 @@ def _stfam_metrics(model, loader, scaler, device, v_d, p_embed):
             pred_sq_sum += np.square(pred_real).sum()
             mask = y_real > 0.5
             if np.any(mask):
-                total_mape += (np.abs(diff[mask]) / y_real[mask]).sum()
+                total_mape += (np.abs(diff[mask]) / y_real[mask]).sum() * 100.0
                 total_mape_elements += int(mask.sum())
 
     mae = total_abs / max(total_elements, 1)
@@ -1720,7 +1720,7 @@ def _stfam_upper_test_metrics(models, test_loaders, scalers, semantic_contexts, 
                 pred_sq_sum += np.square(pred_real).sum()
                 mask = y_real > 0.5
                 if np.any(mask):
-                    total_mape += (np.abs(diff[mask]) / y_real[mask]).sum()
+                    total_mape += (np.abs(diff[mask]) / y_real[mask]).sum() * 100.0
                     total_mape_elements += int(mask.sum())
             if client_elements:
                 y_mean = y_sum / client_elements
@@ -2355,7 +2355,7 @@ def _fedostc_sim_test_metrics(client_models, server_model, global_edge_index, da
                 total_elements += y_real.size
                 mask = y_real > 0.5
                 if np.any(mask):
-                    total_mape += (np.abs(diff[mask]) / y_real[mask]).sum()
+                    total_mape += (np.abs(diff[mask]) / y_real[mask]).sum() * 100.0
                     total_mape_elements += int(mask.sum())
 
     mse = total_sq / max(total_elements, 1)
@@ -2760,7 +2760,7 @@ def _fedgtp_sim_test_metrics(models, datasets, scalers, device):
                 total_elements += y_real.size
                 mask = y_real > 0.5
                 if np.any(mask):
-                    total_mape += (np.abs(diff[mask]) / y_real[mask]).sum()
+                    total_mape += (np.abs(diff[mask]) / y_real[mask]).sum() * 100.0
                     total_mape_elements += int(mask.sum())
     mse = total_sq / max(total_elements, 1)
     return {
@@ -3638,7 +3638,7 @@ def _fedstn_sim_test_metrics(models, datasets, scalers, device):
                 total_elements += y_real.size
                 mask = y_real > 0.5
                 if np.any(mask):
-                    total_mape += (np.abs(diff[mask]) / y_real[mask]).sum()
+                    total_mape += (np.abs(diff[mask]) / y_real[mask]).sum() * 100.0
                     total_mape_elements += int(mask.sum())
 
     mse = total_sq / max(total_elements, 1)
@@ -4134,7 +4134,7 @@ def _fedstg_centralized_test_metrics(client_model, server_model, static_adj, loa
             total_elements += y_real.size
             mask = y_real > 0.5
             if np.any(mask):
-                total_mape += (np.abs(diff[mask]) / y_real[mask]).sum()
+                total_mape += (np.abs(diff[mask]) / y_real[mask]).sum() * 100.0
                 total_mape_elements += int(mask.sum())
 
     mse = total_sq / max(total_elements, 1)
@@ -4653,7 +4653,7 @@ def run_one_global(spec, dataset_name, feature, opts):
 
         configure_clients_for_global(args.dataset_name)
         init_seed(args.seed)
-        full_setting = get_setting(StandaloneCtx(0))
+        full_setting = get_setting(StandaloneCtx(0), full_graph=True)
         _, _, test_set, global_model, _, _, _, _, _, scaler, _ = full_setting
         if global_model is None:
             raise NotImplementedError("SFL global upper-bound requires a full-graph model instance.")
@@ -4815,7 +4815,7 @@ def run_one_global(spec, dataset_name, feature, opts):
             or (spec.method == "FUELS" and getattr(opts, "fuels_global_mode", "upper") == "centralized_sim")
             or fedgtp_centralized_sim
         )
-        else get_setting(ctx)
+        else get_setting(ctx, full_graph=True)
     )
     opts.current_rank = 0
     metrics = train_baseline(setting, spec, opts)

@@ -83,8 +83,11 @@ parser.add_argument('--t_out',
                     default=3,
                     type=int)
 
+parser.add_argument('--rounds', '--round',
+                    help='total federated communication round budget;',
+                    type=int)
 parser.add_argument('--epochs',
-                    help='number of epochs;',
+                    help='legacy training budget (standalone: epochs; Fed4TP: rounds per window);',
                     type=int,
                     default=5)
 
@@ -94,7 +97,7 @@ parser.add_argument('--target_epochs',
                     default=100)
 
 parser.add_argument('--local_epochs',
-                    help='number of local client epochs;',
+                    help='number of client epochs per federated round;',
                     type=int,
                     default=1)
 
@@ -666,3 +669,9 @@ parser.add_argument('--sedlr_bayes_reopt_every',
 
 
 args, _ = parser.parse_known_args()
+if args.rounds is not None:
+    args.epochs = args.rounds
+if args.epochs < 1:
+    parser.error('--rounds must be at least 1')
+if args.local_epochs < 1:
+    parser.error('--local_epochs must be at least 1')

@@ -273,7 +273,7 @@ def run_fedmssa_strict_global(opts):
             f"sizes={[len(nodes) for nodes in args.nodes_per]}",
             flush=True,
         )
-        setting = get_setting(StandaloneCtx(0))
+        setting = get_setting(StandaloneCtx(0), full_graph=True)
         metrics = train_fedmssa_standalone(setting, opts)
         row = result_row(spec, args.dataset_name, feature, "global", metrics)
         write_raw_result("global", row)
@@ -425,7 +425,7 @@ def run_tdlr_streaming_paradigm(paradigm, opts):
             from fate_main import get_setting
 
             metrics = train_tdlr_streaming_standalone(
-                get_setting(StandaloneCtx(0)), opts, "TDLR global"
+                get_setting(StandaloneCtx(0), full_graph=True), opts, "TDLR global"
             )
             row = result_row(spec, args.dataset_name, feature, "global", metrics)
             write_raw_result("global", row)
