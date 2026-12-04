@@ -4,18 +4,20 @@ import math
 import os
 import torch
 import numpy as np
-import pandas as pd
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from model.FGNNEH import FGNNEH_Server
-from lib.load_dataset import _build_compact_edge_index_from_distance
+from lib.gradient_clipping import enable_p90_gradient_clipping
+from lib.load_dataset import _build_compact_edge_index_from_distance, load_road_distances
 # ⚠️ 这里补上了上一版不小心漏掉的 evaluate_client_model
+from lib.utils import raw_absolute_error_sum
 from lib.utils import ExplicitEarlyStopper, EarlyStopSignal, evaluate_client_model
 from privacy.protection import l2_norm
 from privacy.runtime_protection import (
     protected_arbiter_put, record_he_ttp_downlink, unprotect_he_ttp_payload,
 )
 from privacy.attack_trace import capture_he_ttp_insider_upper_bound
+from lib.wape import sum_abs, wape_percent
 
 
 def _partial_hypernode_view(hypernode, args):
@@ -58,6 +60,9 @@ def _initial_client_hypergraph(args):
         print(f"[FGNNEH] Missing {distance_path}; initial hypergraph has no cross-client edges.", flush=True)
         return adjacency
     nodes_per = getattr(args, "nodes_per", None)
+    if nodes_per is None and args.dataset_name == "PeMS03" and args.num_clients == 4:
+        from data.dividing import PeMS03FLOW_4p_metis
+        nodes_per = PeMS03FLOW_4p_metis
     if nodes_per is None:
         # PeMS03/07/08 use the legacy contiguous split, which is normally
         # created only inside get_setting() on the clients.
@@ -71,11 +76,12 @@ def _initial_client_hypergraph(args):
         nodes_per = [list(range(int(boundaries[i]), int(boundaries[i + 1])))
                      for i in range(args.num_clients)]
     num_nodes = sum(len(nodes) for nodes in nodes_per)
+    distances = load_road_distances(distance_path, args.dataset_name)
     try:
-        edges = _build_compact_edge_index_from_distance(
-            pd.read_csv(distance_path), num_nodes, args.dataset_name
-        )
+        edges = _build_compact_edge_index_from_distance(distances, num_nodes, args.dataset_name)
     except (ValueError, KeyError) as exc:
+        if args.dataset_name == "PeMS03":
+            raise
         print(f"[FGNNEH] Cannot map road edges to clients: {exc}; using no cross-client edges.", flush=True)
         return adjacency
     owners = {}
@@ -99,6 +105,7 @@ def train_fgnneh_task(ctx, args, get_setting_fn):
         print(f"[FGNNEH Server Rank {ctx.rank}] Starting road-graph topology adaptation...", flush=True)
         server_model = FGNNEH_Server(args.num_clients, args.hidden_dim).to(args.device)
         optimizer_server = torch.optim.Adam(server_model.parameters(), lr=args.lr)
+        enable_p90_gradient_clipping(optimizer_server, "FGNNEH server")
         
         hyper_adj = _initial_client_hypergraph(args)
             
@@ -260,9 +267,11 @@ def train_fgnneh_task(ctx, args, get_setting_fn):
                 # ----------------- 2. 验证阶段 (归一化数据) -----------------
                 model.eval()
                 val_start_t = time.time()
-                val_mae, val_rmse, val_mape = 0.0, 0.0, 0.0  # 新增 val_mape
-                val_elements, valid_val_mape_count = 0, 0    # 新增 valid_val_mape_count
-                physical_mape_sum, physical_mape_count = 0.0, 0
+                val_mae, val_rmse = 0.0, 0.0
+                val_abs_raw = 0.0
+                val_elements = 0
+                paper_feedback_sum, paper_feedback_count = 0.0, 0
+                val_abs_target_sum = 0.0
                 
                 with torch.no_grad():
                     for x_val, y_val in val_loader:
@@ -278,43 +287,39 @@ def train_fgnneh_task(ctx, args, get_setting_fn):
 
                         y_real = scaler.inverse_transform(y_val).cpu().numpy()
                         pred_real = scaler.inverse_transform(pred_val).cpu().numpy()
+                        val_abs_target_sum += sum_abs(y_real)
                         real_mask = y_real > 0.5
                         if np.any(real_mask):
-                            physical_mape_sum += np.sum(
+                            paper_feedback_sum += np.sum(
                                 np.abs(y_real[real_mask] - pred_real[real_mask]) / y_real[real_mask]
                             )
-                            physical_mape_count += np.count_nonzero(real_mask)
+                            paper_feedback_count += np.count_nonzero(real_mask)
                         
                         y_cpu = y_val.cpu().numpy()
                         pred_cpu = pred_val.cpu().numpy()
                         
                         val_mae += np.sum(np.abs(y_cpu - pred_cpu))
+                        val_abs_raw += raw_absolute_error_sum(pred_cpu, y_cpu, scaler)
                         val_rmse += np.sum((y_cpu - pred_cpu) ** 2)
                         val_elements += y_cpu.size
                         
-                        # 【新增】：计算归一化尺度下的 MAPE
-                        # 加上绝对值和微小阈值防除零（因为 std 归一化后会有很多接近0的数据）
-                        mask = np.abs(y_cpu) > 1e-3
-                        if np.sum(mask) > 0:
-                            val_mape += np.sum(np.abs(y_cpu[mask] - pred_cpu[mask]) / np.abs(y_cpu[mask]))
-                            valid_val_mape_count += np.sum(mask)
                 
                 norm_val_mae = val_mae / val_elements
+                val_mae_raw = val_abs_raw / max(val_elements, 1)
                 norm_val_rmse = math.sqrt(val_rmse / val_elements)
-                # 【新增】：计算百分比 MAPE
-                norm_val_mape = (val_mape / valid_val_mape_count * 100) if valid_val_mape_count > 0 else 0.0
                 
                 total_val_time += (time.time() - val_start_t)
                 
-                # 【修改】：在 print 中加上 Norm Val MAPE 的打印
-                print(f"[Client {ctx.rank}] Epoch {epoch} | Train Loss: {epoch_loss/max(1, STEPS):.4f} | Norm Val MAE: {norm_val_mae:.4f} | Norm Val RMSE: {norm_val_rmse:.4f} | Norm Val MAPE: {norm_val_mape:.2f}%", flush=True)
+                # 【修改】：在 print 中加上 Norm Val WAPE 的打印
+                val_wape = wape_percent(val_abs_raw, val_abs_target_sum)
+                print(f"[Client {ctx.rank}] Epoch {epoch} | Train Loss: {epoch_loss/max(1, STEPS):.4f} | Norm Val MAE: {norm_val_mae:.4f} | Norm Val RMSE: {norm_val_rmse:.4f} | Raw Val WAPE: {val_wape:.2f}%", flush=True)
                 
 
 
-                feedback_mape = physical_mape_sum / max(physical_mape_count, 1)
-                ctx.arbiter.put(f"perf_{epoch}", float(feedback_mape))
+                feedback_score = paper_feedback_sum / max(paper_feedback_count, 1)
+                ctx.arbiter.put(f"perf_{epoch}", float(feedback_score))
 
-                is_best, should_stop = stopper.check_and_sync(norm_val_mae)
+                is_best, should_stop = stopper.check_and_sync(val_mae_raw)
                 if is_best:
                     best_norm_mae = norm_val_mae
                     best_epoch = epoch
@@ -439,8 +444,8 @@ def train_fgnneh_task(ctx, args, get_setting_fn):
         print(f"Rank {ctx.rank}: 🚀 开始测试集评估 (反归一化)...", flush=True)
         model.eval()
         test_start_t = time.time()
-        test_mae, test_rmse, test_mape = 0.0, 0.0, 0.0
-        test_elements, valid_mape_count = 0, 0
+        test_mae, test_rmse, test_wape = 0.0, 0.0, 0.0
+        test_elements, valid_abs_target_sum = 0, 0
         
         with torch.no_grad():
             for x_test, y_test in test_loader:
@@ -462,14 +467,12 @@ def train_fgnneh_task(ctx, args, get_setting_fn):
                 test_rmse += np.sum((y_real - pred_real) ** 2)
                 test_elements += y_real.size
                 
-                mask = y_real > 0.5
-                if np.sum(mask) > 0:
-                    test_mape += np.sum(np.abs(y_real[mask] - pred_real[mask]) / y_real[mask])
-                    valid_mape_count += np.sum(mask)
+                test_wape += sum_abs(y_real - pred_real)
+                valid_abs_target_sum += sum_abs(y_real)
 
         acc_mae = test_mae / test_elements
         acc_rmse = math.sqrt(test_rmse / test_elements)
-        acc_mape = (test_mape / valid_mape_count) * 100.0 if valid_mape_count > 0 else 0.0
+        acc_wape = (test_wape / valid_abs_target_sum) * 100.0 if valid_abs_target_sum > 0 else float("nan")
         
         eff_test_time = time.time() - test_start_t
         eff_val_time = total_val_time / max(actual_epochs, 1) 
@@ -496,4 +499,4 @@ def train_fgnneh_task(ctx, args, get_setting_fn):
         comm_params_per_batch = 4 * args.hidden_dim
         total_comm_params = comm_params_per_batch * STEPS * actual_epochs
 
-        return best_epoch, acc_mae, acc_rmse, acc_mape, total_train_time, eff_val_time, eff_test_time, actual_epochs, eff_flops, total_comm_params
+        return (best_epoch, acc_mae, acc_rmse, acc_wape, total_train_time, eff_val_time, eff_test_time, actual_epochs, eff_flops, total_comm_params, test_wape * 100.0, valid_abs_target_sum)

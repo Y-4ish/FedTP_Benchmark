@@ -29,6 +29,10 @@ os.environ["WANDB_DISABLED"] = "true"
 file_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 print(file_dir)
 sys.path.append(file_dir)
+from lib.gradient_clipping import enable_p90_gradient_clipping
+from lib.lr_trials import record_validation, trial_directory, validation_trial
+from lib.utils import raw_absolute_error_sum
+from lib.benchmark_results import sample_metrics_from_rows, write_benchmark_sample_summary
 from lib.utils import init_seed
 
 import networkx as nx
@@ -190,9 +194,9 @@ from lib.fed4tp_utils import slice_data_for_twt
 from lib.utils import init_seed, evaluate_client_model,extract_ctx_data,GlobalEarlyStopping, federated_early_stopping,FATEGlobalEarlyStoppingCallback,ExplicitEarlyStopper, EarlyStopSignal, unpack_spatiotemporal_batch, align_prediction_and_target, synchronize_cuda_for_timing
 import torch_geometric.utils as pyg_utils
 import matplotlib.pyplot as plt
-from lib.load_dataset import load_dataset, spectral_community_detection,load_grid_dataset_for_fedstn ,read_st_dataset_file
+from lib.load_dataset import load_road_distances, load_dataset, spectral_community_detection,load_grid_dataset_for_fedstn ,read_st_dataset_file
 from lib.grid_partition import grid_rectangular_split, grid_hw_for_dataset
-from lib.partitioning import load_partition_artifact
+from lib.partitioning import SUPPORTED_CLIENT_COUNTS, load_partition_artifact, resolve_strategy
 from lib.twomgtcn_trainer import train_twomgtcn_task
 # FedmSSA is optional for all other baselines.  Keep its missing/corrupted
 # implementation from preventing FCGCN/UFCL (and every unrelated model) from
@@ -209,6 +213,7 @@ import time
 import csv
 import os
 import time
+from lib.wape import sum_abs, wape_percent
 
 
 def _benchmark_run_id():
@@ -217,43 +222,6 @@ def _benchmark_run_id():
         run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     os.environ["BENCHMARK_RUN_ID"] = run_id
     return run_id
-
-
-def _float_or_zero(value):
-    if value in ("", None):
-        return 0.0
-    return float(value)
-
-
-def _int_or_zero(value):
-    if value in ("", None):
-        return 0
-    return int(float(value))
-
-
-def _sample_metrics_from_sums(mae, mse, rmse, mape, elements, abs_sum, sq_sum, mape_sum, mape_elements):
-    total_elements = _int_or_zero(elements)
-    if total_elements <= 0:
-        return {
-            "Sample_MAE": mae,
-            "Sample_MSE": mse,
-            "Sample_RMSE": rmse,
-            "Sample_MAPE": mape,
-            "Sample_Elements": "",
-        }
-
-    total_abs = _float_or_zero(abs_sum)
-    total_sq = _float_or_zero(sq_sum)
-    total_mape = _float_or_zero(mape_sum)
-    total_mape_elements = _int_or_zero(mape_elements)
-    sample_mse = total_sq / max(total_elements, 1)
-    return {
-        "Sample_MAE": round(total_abs / max(total_elements, 1), 4),
-        "Sample_MSE": round(sample_mse, 4),
-        "Sample_RMSE": round(math.sqrt(sample_mse), 4),
-        "Sample_MAPE": round(total_mape / total_mape_elements, 4) if total_mape_elements else 0.0,
-        "Sample_Elements": total_elements,
-    }
 
 
 def _estimate_fedgru_flops(model, sample_x):
@@ -342,198 +310,9 @@ class _InterProcessFileLock:
 
 def log_experiment_results(
     model_name, dataset_client, feature_type,
-    best_epoch, # <--- 新增：最优轮次
-    # 1. Accuracy (准确度)
-    acc_mae, acc_mse, acc_rmse, acc_mape,
-    # 2. Efficiency (效率)
+    best_epoch, acc_mae, acc_mse, acc_rmse, acc_wape,
     eff_train_time, eff_val_time, eff_test_time, eff_comm_size_mb, eff_train_round, eff_flops,
-    acc_elements="", acc_abs_error_sum="", acc_sq_error_sum="", acc_mape_error_sum="", acc_mape_elements="",
-    **kwargs # 吸收多余参数防报错
-):
-    """自动记录 Accuracy 和 Efficiency 维度的实验结果到 CSV"""
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.dirname(current_dir)
-    model_log_dir = getattr(args, 'privacy_result_dir', '') or _federated_result_dir(project_root, model_name, args.t_out)
-    os.makedirs(model_log_dir, exist_ok=True)
-    file_path = os.path.join(model_log_dir, "benchmark_results_acc_eff.csv")
-    fieldnames = [
-        'Model', 'Dataset_Client', 'Feature', 'Best_Epoch',
-        'Client_MAE', 'Client_MSE', 'Client_RMSE', 'Client_MAPE',
-        'Acc_MAE', 'Acc_MSE', 'Acc_RMSE', 'Acc_MAPE',
-        'Acc_Elements', 'Acc_AbsErrorSum', 'Acc_SqErrorSum', 'Acc_MAPEErrorSum', 'Acc_MAPEElements',
-        'Sample_MAE', 'Sample_MSE', 'Sample_RMSE', 'Sample_MAPE', 'Sample_Elements',
-        'Eff_TrainTime(s)', 'Eff_ValTime(s)', 'Eff_TestTime(s)', 'Eff_CommSize(MB)', 'Eff_TrainRound', 'Eff_FLOPs(G)',
-        'Protection', 'DP_Sigma', 'DP_ClipNorm', 'HE_Backend', 'Run_ID'
-    ]
-    sample_metrics = _sample_metrics_from_sums(
-        acc_mae, acc_mse, acc_rmse, acc_mape,
-        acc_elements, acc_abs_error_sum, acc_sq_error_sum,
-        acc_mape_error_sum, acc_mape_elements,
-    )
-    row = {
-        'Model': model_name,
-        'Dataset_Client': dataset_client,
-        'Feature': feature_type,
-        'Best_Epoch': best_epoch,
-        'Client_MAE': acc_mae,
-        'Client_MSE': acc_mse,
-        'Client_RMSE': acc_rmse,
-        'Client_MAPE': acc_mape,
-        'Acc_MAE': acc_mae,
-        'Acc_MSE': acc_mse,
-        'Acc_RMSE': acc_rmse,
-        'Acc_MAPE': acc_mape,
-        'Acc_Elements': acc_elements,
-        'Acc_AbsErrorSum': acc_abs_error_sum,
-        'Acc_SqErrorSum': acc_sq_error_sum,
-        'Acc_MAPEErrorSum': acc_mape_error_sum,
-        'Acc_MAPEElements': acc_mape_elements,
-        'Sample_MAE': sample_metrics["Sample_MAE"],
-        'Sample_MSE': sample_metrics["Sample_MSE"],
-        'Sample_RMSE': sample_metrics["Sample_RMSE"],
-        'Sample_MAPE': sample_metrics["Sample_MAPE"],
-        'Sample_Elements': sample_metrics["Sample_Elements"],
-        'Eff_TrainTime(s)': eff_train_time,
-        'Eff_ValTime(s)': eff_val_time,
-        'Eff_TestTime(s)': eff_test_time,
-        'Eff_CommSize(MB)': eff_comm_size_mb,
-        'Eff_TrainRound': eff_train_round,
-        'Eff_FLOPs(G)': eff_flops,
-        'Protection': kwargs.get('protection', getattr(args, 'protection', 'plain')),
-        'HE_Backend': kwargs.get('he_backend', getattr(args, 'he_backend', '')),
-        'DP_Sigma': kwargs.get('dp_sigma', getattr(args, 'dp_sigma', '')),
-        'DP_ClipNorm': kwargs.get('dp_clip_norm', getattr(args, 'dp_clip_norm', '')),
-        'Run_ID': _benchmark_run_id(),
-    }
-    
-    file_exists = os.path.isfile(file_path)
-    existing_rows = []
-    if file_exists:
-        with open(file_path, newline='', encoding='utf-8') as f:
-            reader = csv.DictReader(f)
-            if reader.fieldnames and reader.fieldnames != fieldnames:
-                existing_rows = list(reader)
-                file_exists = False
-    
-    try:
-        mode = 'a' if file_exists else 'w'
-        with open(file_path, mode=mode, newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            if not file_exists:
-                # 加上 Best_Epoch 和 Eff_ValTime(s) 表头
-                writer.writerow([
-                    'Model', 'Dataset_Client', 'Feature', 'Best_Epoch',
-                    'Client_MAE', 'Client_MSE', 'Client_RMSE', 'Client_MAPE',
-                    'Acc_MAE', 'Acc_MSE', 'Acc_RMSE', 'Acc_MAPE',
-                    'Acc_Elements', 'Acc_AbsErrorSum', 'Acc_SqErrorSum', 'Acc_MAPEErrorSum', 'Acc_MAPEElements',
-                    'Sample_MAE', 'Sample_MSE', 'Sample_RMSE', 'Sample_MAPE', 'Sample_Elements',
-                    'Eff_TrainTime(s)', 'Eff_ValTime(s)', 'Eff_TestTime(s)', 'Eff_CommSize(MB)', 'Eff_TrainRound', 'Eff_FLOPs(G)',
-                    'Protection', 'DP_Sigma', 'DP_ClipNorm', 'HE_Backend', 'Run_ID'
-                ])
-                for old_row in existing_rows:
-                    writer.writerow([old_row.get(name, "") for name in fieldnames])
-            
-            # 写入数据
-            writer.writerow([
-                model_name, dataset_client, feature_type, best_epoch,
-                acc_mae, acc_mse, acc_rmse, acc_mape,
-                acc_mae, acc_mse, acc_rmse, acc_mape,
-                acc_elements, acc_abs_error_sum, acc_sq_error_sum, acc_mape_error_sum, acc_mape_elements,
-                sample_metrics["Sample_MAE"], sample_metrics["Sample_MSE"], sample_metrics["Sample_RMSE"],
-                sample_metrics["Sample_MAPE"], sample_metrics["Sample_Elements"],
-                eff_train_time, eff_val_time, eff_test_time, eff_comm_size_mb, eff_train_round, eff_flops,
-                kwargs.get('protection', getattr(args, 'protection', 'plain')),
-                kwargs.get('dp_sigma', getattr(args, 'dp_sigma', '')),
-                kwargs.get('dp_clip_norm', getattr(args, 'dp_clip_norm', '')),
-                kwargs.get('he_backend', getattr(args, 'he_backend', '')),
-                _benchmark_run_id()
-            ])
-        print(f"CSV result saved to: {file_path}")
-        write_benchmark_sample_summary(file_path)
-    except Exception as e:
-        print(f"CSV 写入失败，报错: {e}")
-
-def write_benchmark_sample_summary(raw_path):
-    summary_path = raw_path.replace(".csv", "_summary.csv")
-    summary_fields = [
-        "Model", "Dataset", "Feature", "Clients",
-        "Client_MAE", "Client_MSE", "Client_RMSE", "Client_MAPE",
-        "Client_Mean_MAE", "Client_Mean_MSE", "Client_Mean_RMSE", "Client_Mean_MAPE",
-        "Sample_MAE", "Sample_MSE", "Sample_RMSE", "Sample_MAPE", "Sample_Elements",
-        "Run_ID",
-    ]
-    if not os.path.isfile(raw_path):
-        return
-
-    with open(raw_path, newline='', encoding='utf-8') as f:
-        rows = list(csv.DictReader(f))
-
-    grouped = {}
-    for row in rows:
-        dataset_client = row.get("Dataset_Client", "")
-        if "_client" not in dataset_client:
-            continue
-        dataset = dataset_client.rsplit("_client", 1)[0]
-        run_id = row.get("Run_ID") or "legacy"
-        key = (run_id, row.get("Model", ""), dataset, row.get("Feature", ""))
-        grouped.setdefault(key, []).append(row)
-
-    summary_rows = []
-    for (run_id, model_name, dataset, feature), group_rows in grouped.items():
-        client_mae = [float(r.get("Acc_MAE") or 0.0) for r in group_rows]
-        client_mse = [float(r.get("Acc_MSE") or 0.0) for r in group_rows]
-        client_rmse = [float(r.get("Acc_RMSE") or 0.0) for r in group_rows]
-        client_mape = [float(r.get("Acc_MAPE") or 0.0) for r in group_rows]
-        total_elements = sum(_int_or_zero(r.get("Acc_Elements")) for r in group_rows)
-        total_abs = sum(_float_or_zero(r.get("Acc_AbsErrorSum")) for r in group_rows)
-        total_sq = sum(_float_or_zero(r.get("Acc_SqErrorSum")) for r in group_rows)
-        total_mape = sum(_float_or_zero(r.get("Acc_MAPEErrorSum")) for r in group_rows)
-        total_mape_elements = sum(_int_or_zero(r.get("Acc_MAPEElements")) for r in group_rows)
-
-        if total_elements > 0:
-            sample_mae = total_abs / total_elements
-            sample_mse = total_sq / total_elements
-            sample_rmse = math.sqrt(sample_mse)
-            sample_mape = total_mape / total_mape_elements if total_mape_elements else 0.0
-        else:
-            sample_mae = sum(client_mae) / max(len(client_mae), 1)
-            sample_mse = sum(client_mse) / max(len(client_mse), 1)
-            sample_rmse = sum(client_rmse) / max(len(client_rmse), 1)
-            sample_mape = sum(client_mape) / max(len(client_mape), 1)
-
-        summary_rows.append({
-            "Model": model_name,
-            "Dataset": dataset,
-            "Feature": feature,
-            "Clients": len(group_rows),
-            "Client_MAE": round(sum(client_mae) / max(len(client_mae), 1), 4),
-            "Client_MSE": round(sum(client_mse) / max(len(client_mse), 1), 4),
-            "Client_RMSE": round(sum(client_rmse) / max(len(client_rmse), 1), 4),
-            "Client_MAPE": round(sum(client_mape) / max(len(client_mape), 1), 4),
-            "Client_Mean_MAE": round(sum(client_mae) / max(len(client_mae), 1), 4),
-            "Client_Mean_MSE": round(sum(client_mse) / max(len(client_mse), 1), 4),
-            "Client_Mean_RMSE": round(sum(client_rmse) / max(len(client_rmse), 1), 4),
-            "Client_Mean_MAPE": round(sum(client_mape) / max(len(client_mape), 1), 4),
-            "Sample_MAE": round(sample_mae, 4),
-            "Sample_MSE": round(sample_mse, 4),
-            "Sample_RMSE": round(sample_rmse, 4),
-            "Sample_MAPE": round(sample_mape, 4),
-            "Sample_Elements": total_elements,
-            "Run_ID": run_id,
-        })
-
-    with open(summary_path, mode='w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=summary_fields)
-        writer.writeheader()
-        for row in summary_rows:
-            writer.writerow(row)
-
-
-def _log_experiment_results_with_lock(
-    model_name, dataset_client, feature_type,
-    best_epoch, acc_mae, acc_mse, acc_rmse, acc_mape,
-    eff_train_time, eff_val_time, eff_test_time, eff_comm_size_mb, eff_train_round, eff_flops,
-    acc_elements="", acc_abs_error_sum="", acc_sq_error_sum="", acc_mape_error_sum="", acc_mape_elements="",
+    acc_elements="", acc_abs_error_sum="", acc_sq_error_sum="", acc_wape_numerator="", acc_abs_target_sum="",
     **kwargs
 ):
     # Keep the all-message quantity for audit, but publish a training
@@ -591,23 +370,40 @@ def _log_experiment_results_with_lock(
     project_root = os.path.dirname(current_dir)
     model_log_dir = getattr(args, 'privacy_result_dir', '') or _federated_result_dir(project_root, model_name, args.t_out)
     os.makedirs(model_log_dir, exist_ok=True)
-    file_path = os.path.join(model_log_dir, "benchmark_results_acc_eff.csv")
+    if validation_trial():
+        return
+    file_path = os.path.join(model_log_dir, "benchmark_results_wape_acc_eff.csv")
     fieldnames = [
         'Model', 'Dataset_Client', 'Feature', 'Best_Epoch',
-        'Client_MAE', 'Client_MSE', 'Client_RMSE', 'Client_MAPE',
-        'Acc_MAE', 'Acc_MSE', 'Acc_RMSE', 'Acc_MAPE',
-        'Acc_Elements', 'Acc_AbsErrorSum', 'Acc_SqErrorSum', 'Acc_MAPEErrorSum', 'Acc_MAPEElements',
-        'Sample_MAE', 'Sample_MSE', 'Sample_RMSE', 'Sample_MAPE', 'Sample_Elements',
+        'Client_MAE', 'Client_MSE', 'Client_RMSE', 'Client_WAPE',
+        'Acc_MAE', 'Acc_MSE', 'Acc_RMSE', 'Acc_WAPE',
+        'Acc_Elements', 'Acc_AbsErrorSum', 'Acc_SqErrorSum', 'Acc_WAPENumerator', 'Acc_AbsTargetSum',
+        'Sample_MAE', 'Sample_MSE', 'Sample_RMSE', 'Sample_WAPE', 'Sample_Elements',
         'Eff_TrainTime(s)', 'Eff_ValTime(s)', 'Eff_TestTime(s)', 'Eff_CommSize(MB)', 'Eff_TrainRound', 'Eff_FLOPs(G)',
         'Protection', 'DP_Sigma', 'DP_ClipNorm', 'HE_Backend',
         'HE_InitComm(MB)', 'HE_TrainComm(MB)', 'HE_ValComm(MB)',
-        'HE_TestComm(MB)', 'HE_AllPhaseComm(MB)', 'Run_ID'
+        'HE_TestComm(MB)', 'HE_AllPhaseComm(MB)', 'Run_ID', 'Expected_Client_IDs'
     ]
-    sample_metrics = _sample_metrics_from_sums(
-        acc_mae, acc_mse, acc_rmse, acc_mape,
-        acc_elements, acc_abs_error_sum, acc_sq_error_sum,
-        acc_mape_error_sum, acc_mape_elements,
-    )
+    try:
+        acc_wape = float(acc_wape)
+    except (TypeError, ValueError):
+        acc_wape = math.nan
+    if not math.isfinite(acc_wape):
+        acc_wape = "N/A"
+    sample_metrics = sample_metrics_from_rows([{
+        "Acc_Elements": acc_elements,
+        "Acc_AbsErrorSum": acc_abs_error_sum,
+        "Acc_SqErrorSum": acc_sq_error_sum,
+        "Acc_WAPENumerator": acc_wape_numerator,
+        "Acc_AbsTargetSum": acc_abs_target_sum,
+    }])
+    expected_client_ids = kwargs.get("expected_client_ids")
+    if expected_client_ids is None:
+        if getattr(args, "node_clients", False):
+            expected_client_ids = range(len(args.nodes_per))
+        else:
+            expected_client_ids = range(int(args.num_clients))
+    roster = ",".join(str(index) for index in sorted(set(expected_client_ids)))
 
     try:
         with _InterProcessFileLock(file_path):
@@ -630,11 +426,11 @@ def _log_experiment_results_with_lock(
 
                 writer.writerow([
                     model_name, dataset_client, feature_type, best_epoch,
-                    acc_mae, acc_mse, acc_rmse, acc_mape,
-                    acc_mae, acc_mse, acc_rmse, acc_mape,
-                    acc_elements, acc_abs_error_sum, acc_sq_error_sum, acc_mape_error_sum, acc_mape_elements,
+                    acc_mae, acc_mse, acc_rmse, acc_wape,
+                    acc_mae, acc_mse, acc_rmse, acc_wape,
+                    acc_elements, acc_abs_error_sum, acc_sq_error_sum, acc_wape_numerator, acc_abs_target_sum,
                     sample_metrics["Sample_MAE"], sample_metrics["Sample_MSE"], sample_metrics["Sample_RMSE"],
-                    sample_metrics["Sample_MAPE"], sample_metrics["Sample_Elements"],
+                    sample_metrics["Sample_WAPE"], sample_metrics["Sample_Elements"],
                     eff_train_time, eff_val_time, eff_test_time, eff_comm_size_mb, eff_train_round, eff_flops,
                     kwargs.get('protection', getattr(args, 'protection', 'plain')),
                     kwargs.get('dp_sigma', getattr(args, 'dp_sigma', '')),
@@ -642,7 +438,7 @@ def _log_experiment_results_with_lock(
                     kwargs.get('he_backend', getattr(args, 'he_backend', '')),
                     he_init_comm_mb, he_train_comm_mb, he_val_comm_mb,
                     he_test_comm_mb, he_total_comm_mb,
-                    _benchmark_run_id()
+                    _benchmark_run_id(), roster
                 ])
 
             write_benchmark_sample_summary(file_path)
@@ -651,9 +447,6 @@ def _log_experiment_results_with_lock(
         if kwargs.get("raise_on_error", False):
             raise
         print(f"CSV result write failed: {e}")
-
-
-log_experiment_results = _log_experiment_results_with_lock
 
 
 def _restore_best_checkpoint_for_prediction(trainer, model, device, rank=None):
@@ -724,21 +517,19 @@ def _restore_best_checkpoint_for_prediction(trainer, model, device, rank=None):
         return False
 
 
-_PARTITION_CACHE = None
+_PARTITION_CACHE = {}
 
 
 def _initialize_partition(ctx: Context):
     """Prepare the scoped partition for every FATE role, including arbiter."""
-    global _PARTITION_CACHE
     if args.dataset_name not in {"PeMS04", "TaxiBJ"}:
         if getattr(args, "partition_strategy", "auto") != "auto":
             raise ValueError("partition_strategy currently supports only PeMS04 and TaxiBJ.")
         return False
-    allowed_client_counts = {"PeMS04": {2, 4, 8, 16, 32}, "TaxiBJ": {4, 32}}
-    if int(args.num_clients) not in allowed_client_counts[args.dataset_name]:
+    if int(args.num_clients) not in SUPPORTED_CLIENT_COUNTS[args.dataset_name]:
         raise ValueError(
             "The partition experiment suite requires client counts "
-            f"{sorted(allowed_client_counts[args.dataset_name])} for {args.dataset_name}."
+            f"{sorted(SUPPORTED_CLIENT_COUNTS[args.dataset_name])} for {args.dataset_name}."
         )
     is_explicit_partition_study = getattr(args, "partition_strategy", "auto") != "auto"
     if is_explicit_partition_study and int(args.seed) != 42:
@@ -760,15 +551,12 @@ def _initialize_partition(ctx: Context):
     actual_ratios = (float(args.train_ratio), float(args.val_ratio), float(args.test_ratio))
     if any(abs(actual - expected) > 1e-9 for actual, expected in zip(actual_ratios, expected_ratios)):
         raise ValueError("The partition experiment suite requires train/val/test = 0.7/0.1/0.2.")
-    if _PARTITION_CACHE is None:
-        _PARTITION_CACHE = load_partition_artifact(
-            dataset_name=args.dataset_name,
-            strategy=getattr(args, "partition_strategy", "auto"),
-            num_clients=args.num_clients,
-            seed=partition_seed,
-            project_root=file_dir,
-        )
-    nodes_per, metadata = _PARTITION_CACHE
+    num_clients = int(args.num_clients)
+    strategy = resolve_strategy(args.dataset_name, getattr(args, "partition_strategy", "auto"), num_clients)
+    cache_key = (args.dataset_name, strategy, num_clients, partition_seed)
+    if cache_key not in _PARTITION_CACHE:
+        _PARTITION_CACHE[cache_key] = load_partition_artifact(*cache_key, project_root=file_dir)
+    nodes_per, metadata = _PARTITION_CACHE[cache_key]
     args.nodes_per = [list(group) for group in nodes_per]
     # The legacy get_setting implementation still resolves this symbol with
     # eval().  Supplying the selected partition preserves its downstream setup.
@@ -997,12 +785,12 @@ def _get_setting_legacy(ctx: Context, *, full_graph=False):
             # initial graph weight before generating a learned graph.
             distance_file = os.path.join(file_dir, 'data', args.dataset_name, 'distance.csv')
             if os.path.exists(distance_file):
-                distance_rows = pd.read_csv(distance_file)
+                distance_rows = load_road_distances(distance_file, args.dataset_name)
                 if {'from', 'to', 'cost'}.issubset(distance_rows.columns):
                     raw_ids = sorted(set(distance_rows['from'].astype(int)) |
                                      set(distance_rows['to'].astype(int)))
                     compact = ({raw: raw for raw in raw_ids}
-                               if raw_ids == list(range(current_total_nodes))
+                               if args.dataset_name == "PeMS03" or raw_ids == list(range(current_total_nodes))
                                else {raw: index for index, raw in enumerate(raw_ids)})
                     local = {int(global_id): index for index, global_id in enumerate(selected_nodes)}
                     weighted = torch.zeros_like(A_dense)
@@ -1143,7 +931,7 @@ def _get_setting_legacy(ctx: Context, *, full_graph=False):
         A_sp_raw = np.zeros((N, N))
         
         if os.path.exists(dist_file):
-            dist_df = pd.read_csv(dist_file)
+            dist_df = load_road_distances(dist_file, args.dataset_name)
             node_map = {global_id: i for i, global_id in enumerate(node_indices)}
             
             for _, row in dist_df.iterrows():
@@ -1323,7 +1111,7 @@ def _get_setting_legacy(ctx: Context, *, full_graph=False):
         if os.path.exists(dist_file):
             print(f"Rank {ctx.rank}: [FCGCN 严格模式] 正在加载 distance.csv 并构建客户端内部无向加权图.")
 
-            dist_df = pd.read_csv(dist_file)
+            dist_df = load_road_distances(dist_file, args.dataset_name)
 
             if 'from' not in dist_df.columns or 'to' not in dist_df.columns or 'cost' not in dist_df.columns:
                 raise ValueError(
@@ -1528,7 +1316,7 @@ def _get_setting_legacy(ctx: Context, *, full_graph=False):
         
         if os.path.exists(dist_file):
             print(f"Rank {ctx.rank}: [严格模式] 正在加载物理距离构建无向加权图...")
-            dist_df = pd.read_csv(dist_file)
+            dist_df = load_road_distances(dist_file, args.dataset_name)
             
             is_already_weight = dist_df['cost'].max() <= 1.0
             
@@ -1812,6 +1600,9 @@ def _get_setting_legacy(ctx: Context, *, full_graph=False):
         loss = base_loss
 
     optimizer = torch.optim.Adam(params=model.parameters(), lr=args.lr, weight_decay=args.wd)
+    federated_p90 = getattr(args, "federated_p90_gradient_clipping", False)
+    if federated_p90:
+        enable_p90_gradient_clipping(optimizer, f"{args.model} rank={ctx.rank} client")
     lr_scheduler = None
 
    
@@ -1829,7 +1620,8 @@ def _get_setting_legacy(ctx: Context, *, full_graph=False):
             )
         )
         train_args = TrainingArguments(
-            output_dir=os.path.join("./checkpoints", checkpoint_tag),
+            device_override=args.device,
+            output_dir=os.path.join(trial_directory() or ".", "checkpoints", checkpoint_tag),
             lr_scheduler_type="constant" if args.benchmark_fixed_lr else "linear",
             save_total_limit=2,
             num_train_epochs=args.epochs,
@@ -1847,6 +1639,9 @@ def _get_setting_legacy(ctx: Context, *, full_graph=False):
             metric_for_best_model="eval_mae",
             greater_is_better=False
         )
+        if federated_p90:
+            # The optimizer hook clips once, including on the native Trainer path.
+            train_args.max_grad_norm = 0.0
         train_args.ufcl_max_nodes = max_num_nodes_global 
         if getattr(args, 'trainer_mode', '') != 'ufcl':
             print(f"Rank {ctx.rank}: [Config] Successfully injected ufcl_max_nodes={max_num_nodes_global} into TrainArgs")
@@ -1911,7 +1706,7 @@ class FedAvgRoundCallback(TrainerCallback):
         return control
 
     def on_evaluate(self, args, state, control, metrics, **kwargs):
-        is_best, should_stop = self.stopper.check_and_sync(metrics["eval_mae"])
+        is_best, should_stop = self.stopper.check_and_sync(metrics["eval_mae_raw"])
         if is_best:
             self.best_round = self.round
         # HF retains the checkpoint when this globally selected round changes.
@@ -1949,7 +1744,6 @@ def train(ctx: Context,
         mse = np.mean((y_true_norm - y_pred_norm) ** 2)
         rmse = np.sqrt(mse)
         
-        # 2. 计算 MAPE (必须先反归一化还原为真实交通流)
         if hasattr(scaler, 'inverse_transform'):
             y_true_real = scaler.inverse_transform(y_true_norm)
             y_pred_real = scaler.inverse_transform(y_pred_norm)
@@ -1958,19 +1752,17 @@ def train(ctx: Context,
             y_true_real = y_true_norm * scaler.std + scaler.mean
             y_pred_real = y_pred_norm * scaler.std + scaler.mean
 
-        # 过滤真实流量小于 0.5 的车次 (交通流通常是整数，<0.5基本就是无车)
-        mask = y_true_real > 0.5
-        
-        if np.sum(mask) > 0:
-            mape = np.mean(np.abs((y_true_real[mask] - y_pred_real[mask]) / y_true_real[mask])) * 100
-        else:
-            mape = 0.0
-
+        raw_error = np.asarray(y_pred_real) - np.asarray(y_true_real)
+        mse_raw = float(np.mean(np.square(raw_error)))
+        wape = wape_percent(sum_abs(raw_error), sum_abs(y_true_real))
         return {
             'mae': mae,
             'rmse': rmse,
             'mse': mse,
-            'mape': mape
+            'mae_raw': float(np.mean(np.abs(raw_error))),
+            'rmse_raw': math.sqrt(mse_raw),
+            'mse_raw': mse_raw,
+            'wape': wape,
         }
 
     def prediction_metric_sums(prediction_output):
@@ -1989,13 +1781,12 @@ def train(ctx: Context,
             y_pred_real = y_pred_norm * scaler.std + scaler.mean
 
         diff = y_pred_real - y_true_real
-        mask = y_true_real > 0.5
         return {
             "elements": int(y_true_real.size),
             "abs_error_sum": float(np.abs(diff).sum()),
             "sq_error_sum": float(np.square(diff).sum()),
-            "mape_error_sum": float((np.abs(diff[mask]) / y_true_real[mask]).sum() * 100.0) if np.any(mask) else 0.0,
-            "mape_elements": int(mask.sum()) if np.any(mask) else 0,
+            "wape_numerator": sum_abs(diff) * 100.0,
+            "abs_target_sum": sum_abs(y_true_real),
         }
 
     
@@ -2057,10 +1848,10 @@ def train(ctx: Context,
     # 写csv
     if not ctx.is_on_arbiter:
         # 1. Accuracy 指标提取
-        eval_maes = [d["eval_mae"] * scaler.metrics_coef for d in trainer.state.log_history if "eval_mae" in d]
-        eval_rmses = [d["eval_rmse"] * scaler.metrics_coef for d in trainer.state.log_history if "eval_rmse" in d]
-        eval_mses = [d["eval_mse"] * (scaler.metrics_coef ** 2) for d in trainer.state.log_history if "eval_mse" in d]
-        eval_mapes = [d["eval_mape"] for d in trainer.state.log_history if "eval_mape" in d]
+        eval_maes = [d["eval_mae_raw"] for d in trainer.state.log_history if "eval_mae_raw" in d]
+        eval_rmses = [d["eval_rmse_raw"] for d in trainer.state.log_history if "eval_rmse_raw" in d]
+        eval_mses = [d["eval_mse_raw"] for d in trainer.state.log_history if "eval_mse_raw" in d]
+        eval_wapes = [d["eval_wape"] for d in trainer.state.log_history if "eval_wape" in d]
         
         if eval_maes and eval_rmses:
             best_epoch = round_callback.best_round
@@ -2071,7 +1862,7 @@ def train(ctx: Context,
             acc_mae = round(eval_maes[best_epoch_idx], 4)
             acc_rmse = round(eval_rmses[best_epoch_idx], 4)
             acc_mse = round(eval_mses[best_epoch_idx], 4) if eval_mses else 0.0
-            acc_mape = round(eval_mapes[best_epoch_idx], 4) if eval_mapes else 0.0
+            acc_wape = round(eval_wapes[best_epoch_idx], 4) if eval_wapes else float("nan")
             
             # 2. Efficiency 指标计算
             # (1) 训练总时间
@@ -2087,8 +1878,8 @@ def train(ctx: Context,
             acc_elements = ""
             acc_abs_error_sum = ""
             acc_sq_error_sum = ""
-            acc_mape_error_sum = ""
-            acc_mape_elements = ""
+            acc_wape_numerator = ""
+            acc_abs_target_sum = ""
 
             if test_data is not None:
                 if not _restore_best_checkpoint_for_prediction(trainer, model, args.device, rank=ctx.rank):
@@ -2098,14 +1889,14 @@ def train(ctx: Context,
                 acc_elements = sample_stats["elements"]
                 acc_abs_error_sum = sample_stats["abs_error_sum"]
                 acc_sq_error_sum = sample_stats["sq_error_sum"]
-                acc_mape_error_sum = sample_stats["mape_error_sum"]
-                acc_mape_elements = sample_stats["mape_elements"]
+                acc_wape_numerator = sample_stats["wape_numerator"]
+                acc_abs_target_sum = sample_stats["abs_target_sum"]
                 if acc_elements:
                     acc_mae = round(acc_abs_error_sum / max(acc_elements, 1), 4)
                     acc_mse = round(acc_sq_error_sum / max(acc_elements, 1), 4)
                     acc_rmse = round(math.sqrt(acc_sq_error_sum / max(acc_elements, 1)), 4)
-                    acc_mape = round(
-                        acc_mape_error_sum / max(acc_mape_elements, 1) if acc_mape_elements else 0.0,
+                    acc_wape = round(
+                        acc_wape_numerator / acc_abs_target_sum if acc_abs_target_sum else float("nan"),
                         4,
                     )
 
@@ -2156,7 +1947,7 @@ def train(ctx: Context,
                     acc_mae = round(test_metrics.get("test_mae", 0.0) * scaler.metrics_coef, 4)
                     acc_rmse = round(test_metrics.get("test_rmse", 0.0) * scaler.metrics_coef, 4)
                     acc_mse = round(test_metrics.get("test_mse", 0.0) * (scaler.metrics_coef ** 2), 4)
-                    acc_mape = round(test_metrics.get("test_mape", 0.0), 4) 
+                    acc_wape = round(test_metrics.get("test_wape", 0.0), 4) 
 
             eff_test_time = round(time.time() - start_test_time, 4)
             
@@ -2198,7 +1989,7 @@ def train(ctx: Context,
                 best_epoch=best_epoch, # <--- 传入 best_epoch
                 
                 # Accuracy
-                acc_mae=acc_mae, acc_mse=acc_mse, acc_rmse=acc_rmse, acc_mape=acc_mape,
+                acc_mae=acc_mae, acc_mse=acc_mse, acc_rmse=acc_rmse, acc_wape=acc_wape,
                 
                 # Efficiency
                 eff_train_time=eff_train_time, 
@@ -2208,8 +1999,8 @@ def train(ctx: Context,
                 acc_elements=acc_elements,
                 acc_abs_error_sum=acc_abs_error_sum,
                 acc_sq_error_sum=acc_sq_error_sum,
-                acc_mape_error_sum=acc_mape_error_sum,
-                acc_mape_elements=acc_mape_elements,
+                acc_wape_numerator=acc_wape_numerator,
+                acc_abs_target_sum=acc_abs_target_sum,
                 raise_on_error=stopped_early,
             )
             print(f"🎉 Client {ctx.rank} ({args.model} - {args.feature_type}) 实验完成！")
@@ -2226,8 +2017,8 @@ def train(ctx: Context,
     # train_end_time = time.time()
     if ctx.is_on_guest:
         train_loss_record = [d["loss"] * scaler.metrics_coef for d in trainer.state.log_history if "loss" in d]
-        eval_mae_record = [d["eval_mae"] * scaler.metrics_coef for d in trainer.state.log_history if "eval_mae" in d]
-        # eval_rmse_record = [d["eval_rmse"] * scaler.metrics_coef for d in trainer.state.log_history[1:-1:2]]
+        eval_mae_record = [d["eval_mae_raw"] for d in trainer.state.log_history if "eval_mae_raw" in d]
+        # eval_rmse_record = [d["eval_rmse_raw"] for d in trainer.state.log_history[1:-1:2]]
         #
         #
         #
@@ -2340,7 +2131,6 @@ def train(ctx: Context,
         # metrics_d = {'mae': 0,
         #              'rmse': 0,
         #              'mse': 0,
-        #              'mape': 0}
         #
         # for i, (data, y) in enumerate(val_loader):
         #     ypred, _ = target_model(data)
@@ -2354,7 +2144,6 @@ def train(ctx: Context,
         #     metrics_d['mae'] += np.sum(np.abs(y_cpu - y_pred_cpu)).item() / args.t_out / N
         #     metrics_d['rmse'] += np.sum((y_cpu - y_pred_cpu) ** 2).item() / args.t_out / N
         #     metrics_d['mse'] += np.sum((y_cpu - y_pred_cpu) ** 2).item() / args.t_out / N
-        #     metrics_d['mape'] += np.sum(np.abs((y_cpu - y_pred_cpu) / y_cpu) * 100).item() / args.t_out / N
         #
         #
         # target_eval_loss = np.mean(np.array(epoch_loss)).item()
@@ -2362,7 +2151,6 @@ def train(ctx: Context,
         # metrics_d['mae'] = metrics_d['mae'] / len(val_set) * scaler.metrics_coef
         # metrics_d['rmse'] = math.sqrt(metrics_d['rmse'] / len(val_set)) * scaler.metrics_coef
         # metrics_d['mse'] = metrics_d['mse'] / len(val_set) * scaler.metrics_coef * scaler.metrics_coef
-        # metrics_d['mape'] = metrics_d['mape'] / len(val_set)
         #
         # print("Test [%.2fs], loss %.4f" % (time.time() - start_time, target_eval_loss))
         #
@@ -2434,10 +2222,9 @@ def train(ctx: Context,
         # new_trainer.train()
         #
         # new_train_loss_record = [d["loss"] * scaler.metrics_coef for d in new_trainer.state.log_history[:-1:2]]
-        # new_eval_mae_record = [d["eval_mae"] * scaler.metrics_coef for d in new_trainer.state.log_history[1:-1:2]]
-        # new_eval_rmse_record = [d["eval_rmse"] * scaler.metrics_coef for d in new_trainer.state.log_history[1:-1:2]]
-        # new_eval_mse_record = [d["eval_mse"] * scaler.metrics_coef for d in new_trainer.state.log_history[1:-1:2]]
-        # new_eval_mape_record = [d["eval_mape"] * scaler.metrics_coef for d in new_trainer.state.log_history[1:-1:2]]
+        # new_eval_mae_record = [d["eval_mae_raw"] for d in new_trainer.state.log_history[1:-1:2]]
+        # new_eval_rmse_record = [d["eval_rmse_raw"] for d in new_trainer.state.log_history[1:-1:2]]
+        # new_eval_mse_record = [d["eval_mse_raw"] for d in new_trainer.state.log_history[1:-1:2]]
         #
         # with open('./new_eval_mae.txt', 'w') as f:
         #     for num in new_eval_mae_record:
@@ -2451,8 +2238,6 @@ def train(ctx: Context,
         #     for num in new_eval_rmse_record:
         #         f.write(f"{num:.4f}\n")
         #
-        # with open('./new_eval_mape.txt', 'w') as f:
-        #     for num in new_eval_mape_record:
         #         f.write(f"{num:.4f}\n")
         #
         plt.plot(list(range(1, len(train_loss_record) + 1)), train_loss_record, label="train_loss")
@@ -2795,6 +2580,7 @@ def train_fedgtp(ctx):
             if not ctx.is_on_arbiter:
                 model.eval()
                 val_mae_norm, val_rmse_norm = 0.0, 0.0
+                val_abs_raw = 0.0
                 actual_elements = 0
                 val_start_time = time.time()
 
@@ -2823,12 +2609,14 @@ def train_fedgtp(ctx):
 
                         diff = pred - y
                         val_mae_norm += diff.abs().sum().item()
+                        val_abs_raw += raw_absolute_error_sum(pred, y, scaler)
                         val_rmse_norm += (diff ** 2).sum().item()
                         actual_elements += y.numel()
 
                 total_val_time += (time.time() - val_start_time)
 
                 final_val_mae_norm = val_mae_norm / actual_elements
+                val_mae_raw = val_abs_raw / max(actual_elements, 1)
                 final_val_rmse_norm = math.sqrt(val_rmse_norm / actual_elements)
 
                 _log(
@@ -2841,7 +2629,7 @@ def train_fedgtp(ctx):
                 is_best, should_stop_training = federated_early_stopping(
                     ctx,
                     actual_val_rounds,
-                    local_metric=final_val_mae_norm
+                    local_metric=val_mae_raw
                 )
                 if is_best:
                     best_norm_mae = final_val_mae_norm
@@ -2891,8 +2679,8 @@ def train_fedgtp(ctx):
         synchronize_cuda_for_timing(args.device)
         test_start_t = time.perf_counter()
 
-        test_mae_real, test_rmse_real, test_mape_real = 0.0, 0.0, 0.0
-        total_test_elements, valid_mape_count = 0, 0
+        test_mae_real, test_rmse_real, test_wape_real = 0.0, 0.0, 0.0
+        total_test_elements, valid_abs_target_sum = 0, 0
 
         test_comm_hook = _make_client_comm_hook("TEST")
 
@@ -2924,14 +2712,12 @@ def train_fedgtp(ctx):
                 test_rmse_real += np.sum((y_real - pred_real) ** 2)
                 total_test_elements += y_real.size
 
-                mask = y_real > 0.5
-                if np.sum(mask) > 0:
-                    test_mape_real += np.sum(np.abs(y_real[mask] - pred_real[mask]) / y_real[mask])
-                    valid_mape_count += np.sum(mask)
+                test_wape_real += sum_abs(y_real - pred_real)
+                valid_abs_target_sum += sum_abs(y_real)
 
         acc_mae = test_mae_real / total_test_elements
         acc_rmse = math.sqrt(test_rmse_real / total_test_elements)
-        acc_mape = (test_mape_real / valid_mape_count) * 100 if valid_mape_count > 0 else 0.0
+        acc_wape = (test_wape_real / valid_abs_target_sum) * 100 if valid_abs_target_sum > 0 else float("nan")
         acc_mse = acc_rmse ** 2
         eff_test_time = time.time() - test_start_t
 
@@ -2989,14 +2775,15 @@ def train_fedgtp(ctx):
 
         final_csv_string = (
             f"{args.model},{dataset_client_name},{args.feature_type},{best_epoch + 1},"
-            f"{round(acc_mae, 4)},{round(acc_mse, 4)},{round(acc_rmse, 4)},{round(acc_mape, 4)},"
+            f"{round(acc_mae, 4)},{round(acc_mse, 4)},{round(acc_rmse, 4)},{round(acc_wape, 4)},"
             f"{eff_train_time},{eff_val_time},{round(eff_test_time, 4)},{eff_comm},{actual_global_epochs},{eff_flops}"
         )
 
-        _log("\n📊 [最终物理指标] Model,Dataset_Client,Feature,Best_Epoch,Acc_MAE,Acc_MSE,Acc_RMSE,Acc_MAPE,Eff_TrainTime(s),Eff_ValTime(s),Eff_TestTime(s),Eff_CommSize(MB),Eff_TrainRound,Eff_FLOPs(G)")
+        _log("\n📊 [最终物理指标] Model,Dataset_Client,Feature,Best_Epoch,Acc_MAE,Acc_MSE,Acc_RMSE,Acc_WAPE,Eff_TrainTime(s),Eff_ValTime(s),Eff_TestTime(s),Eff_CommSize(MB),Eff_TrainRound,Eff_FLOPs(G)")
         _log(f"✅ {final_csv_string}\n")
 
         log_experiment_results(
+            acc_wape_numerator=test_wape_real * 100.0, acc_abs_target_sum=valid_abs_target_sum,
             model_name=args.model,
             dataset_client=dataset_client_name,
             feature_type=args.feature_type,
@@ -3004,7 +2791,7 @@ def train_fedgtp(ctx):
             acc_mae=round(acc_mae, 4),
             acc_mse=round(acc_mse, 4),
             acc_rmse=round(acc_rmse, 4),
-            acc_mape=round(acc_mape, 4),
+            acc_wape=round(acc_wape, 4),
             eff_train_time=eff_train_time,
             eff_val_time=eff_val_time,
             eff_test_time=round(eff_test_time, 4),
@@ -3506,6 +3293,7 @@ def train_fedgtp(ctx):
             if not ctx.is_on_arbiter:
                 model.eval()
                 val_mae_norm, val_rmse_norm = 0.0, 0.0
+                val_abs_raw = 0.0
                 actual_elements = 0
                 val_start_time = time.time()
 
@@ -3534,12 +3322,14 @@ def train_fedgtp(ctx):
 
                         diff = pred - y
                         val_mae_norm += diff.abs().sum().item()
+                        val_abs_raw += raw_absolute_error_sum(pred, y, scaler)
                         val_rmse_norm += (diff ** 2).sum().item()
                         actual_elements += y.numel()
 
                 total_val_time += (time.time() - val_start_time)
 
                 final_val_mae_norm = val_mae_norm / actual_elements
+                val_mae_raw = val_abs_raw / max(actual_elements, 1)
                 final_val_rmse_norm = math.sqrt(val_rmse_norm / actual_elements)
 
                 print(
@@ -3552,7 +3342,7 @@ def train_fedgtp(ctx):
                 is_best, should_stop_training = federated_early_stopping(
                     ctx,
                     actual_val_rounds,
-                    local_metric=final_val_mae_norm
+                    local_metric=val_mae_raw
                 )
                 if is_best:
                     best_norm_mae = final_val_mae_norm
@@ -3597,8 +3387,8 @@ def train_fedgtp(ctx):
         model.eval()
         test_start_t = time.time()
 
-        test_mae_real, test_rmse_real, test_mape_real = 0.0, 0.0, 0.0
-        total_test_elements, valid_mape_count = 0, 0
+        test_mae_real, test_rmse_real, test_wape_real = 0.0, 0.0, 0.0
+        total_test_elements, valid_abs_target_sum = 0, 0
 
         test_comm_hook = _make_client_comm_hook()
 
@@ -3630,14 +3420,12 @@ def train_fedgtp(ctx):
                 test_rmse_real += np.sum((y_real - pred_real) ** 2)
                 total_test_elements += y_real.size
 
-                mask = y_real > 0.5
-                if np.sum(mask) > 0:
-                    test_mape_real += np.sum(np.abs(y_real[mask] - pred_real[mask]) / y_real[mask])
-                    valid_mape_count += np.sum(mask)
+                test_wape_real += sum_abs(y_real - pred_real)
+                valid_abs_target_sum += sum_abs(y_real)
 
         acc_mae = test_mae_real / total_test_elements
         acc_rmse = math.sqrt(test_rmse_real / total_test_elements)
-        acc_mape = (test_mape_real / valid_mape_count) * 100 if valid_mape_count > 0 else 0.0
+        acc_wape = (test_wape_real / valid_abs_target_sum) * 100 if valid_abs_target_sum > 0 else float("nan")
         acc_mse = acc_rmse ** 2
         eff_test_time = time.time() - test_start_t
 
@@ -3694,14 +3482,15 @@ def train_fedgtp(ctx):
 
         final_csv_string = (
             f"{args.model},{dataset_client_name},{args.feature_type},{best_epoch + 1},"
-            f"{round(acc_mae, 4)},{round(acc_mse, 4)},{round(acc_rmse, 4)},{round(acc_mape, 4)},"
+            f"{round(acc_mae, 4)},{round(acc_mse, 4)},{round(acc_rmse, 4)},{round(acc_wape, 4)},"
             f"{eff_train_time},{eff_val_time},{round(eff_test_time, 4)},{eff_comm},{actual_global_epochs},{eff_flops}"
         )
 
-        print("\n📊 [最终物理指标] Model,Dataset_Client,Feature,Best_Epoch,Acc_MAE,Acc_MSE,Acc_RMSE,Acc_MAPE,Eff_TrainTime(s),Eff_ValTime(s),Eff_TestTime(s),Eff_CommSize(MB),Eff_TrainRound,Eff_FLOPs(G)", flush=True)
+        print("\n📊 [最终物理指标] Model,Dataset_Client,Feature,Best_Epoch,Acc_MAE,Acc_MSE,Acc_RMSE,Acc_WAPE,Eff_TrainTime(s),Eff_ValTime(s),Eff_TestTime(s),Eff_CommSize(MB),Eff_TrainRound,Eff_FLOPs(G)", flush=True)
         print(f"✅ {final_csv_string}\n", flush=True)
 
         log_experiment_results(
+            acc_wape_numerator=test_wape_real * 100.0, acc_abs_target_sum=valid_abs_target_sum,
             model_name=args.model,
             dataset_client=dataset_client_name,
             feature_type=args.feature_type,
@@ -3709,7 +3498,7 @@ def train_fedgtp(ctx):
             acc_mae=round(acc_mae, 4),
             acc_mse=round(acc_mse, 4),
             acc_rmse=round(acc_rmse, 4),
-            acc_mape=round(acc_mape, 4),
+            acc_wape=round(acc_wape, 4),
             eff_train_time=eff_train_time,
             eff_val_time=eff_val_time,
             eff_test_time=round(eff_test_time, 4),
@@ -3937,12 +3726,11 @@ def train_fedmetro_fixed(ctx):
         total_val_time = 0.0
         actual_epochs = 0
         stopper = ExplicitEarlyStopper(ctx, args, patience=getattr(args, 'patience', 50), min_delta=1e-4)
-        grad_clip = float(getattr(args, 'fedmetro_grad_clip', 5.0))
 
         def _eval_loader_with_fed_agg(loader, split_name, max_steps, epoch=None, inverse=False):
             model.eval()
-            mae_sum, sq_sum, mape_sum = 0.0, 0.0, 0.0
-            element_count, mape_count = 0, 0
+            mae_sum, sq_sum, wape_sum = 0.0, 0.0, 0.0
+            element_count, target_abs_sum = 0, 0
 
             with torch.no_grad():
                 for step, (x_eval, y_eval) in enumerate(loader):
@@ -3969,10 +3757,8 @@ def train_fedmetro_fixed(ctx):
                     if inverse:
                         y_np = scaler.inverse_transform(y_eval).cpu().numpy()
                         pred_np = scaler.inverse_transform(pred_eval).cpu().numpy()
-                        mask = y_np > 0.5
-                        if np.sum(mask) > 0:
-                            mape_sum += np.sum(np.abs(y_np[mask] - pred_np[mask]) / y_np[mask])
-                            mape_count += np.sum(mask)
+                        wape_sum += sum_abs(y_np - pred_np)
+                        target_abs_sum += sum_abs(y_np)
                     else:
                         y_np = y_eval.cpu().numpy()
                         pred_np = pred_eval.cpu().numpy()
@@ -3985,12 +3771,12 @@ def train_fedmetro_fixed(ctx):
             return {
                 "mae": mae_sum / max(element_count, 1),
                 "rmse": math.sqrt(mse),
-                "mape": (mape_sum / mape_count) * 100 if inverse and mape_count > 0 else 0.0,
+                "wape": (wape_sum / target_abs_sum) * 100 if inverse and target_abs_sum > 0 else float("nan"),
                 "elements": element_count,
                 "abs_error_sum": mae_sum,
                 "sq_error_sum": sq_sum,
-                "mape_error_sum": mape_sum * 100.0,
-                "mape_elements": mape_count,
+                "wape_numerator": wape_sum * 100.0,
+                "abs_target_sum": target_abs_sum,
             }
     else:
         s_guest = ctx.guest.get("init_train_steps")
@@ -4055,8 +3841,6 @@ def train_fedmetro_fixed(ctx):
 
                     if _is_finite_tensor(g_total):
                         torch.autograd.backward(AGG_i_t, g_total)
-                        if grad_clip > 0:
-                            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
                         if _model_grads_are_finite(model):
                             optimizer.step()
                         else:
@@ -4109,15 +3893,16 @@ def train_fedmetro_fixed(ctx):
                 model.load_state_dict(global_weights_data, strict=False)
 
                 epoch_val_start = time.time()
-                val_metrics = _eval_loader_with_fed_agg(val_loader, "val", VAL_STEPS, epoch=epoch, inverse=False)
+                val_metrics = _eval_loader_with_fed_agg(val_loader, "val", VAL_STEPS, epoch=epoch, inverse=True)
                 total_val_time += (time.time() - epoch_val_start)
                 final_val_mae_norm = val_metrics["mae"]
+                val_mae_raw = final_val_mae_norm
                 final_val_rmse_norm = val_metrics["rmse"]
 
                 print(f"   ---> [FedMetro federated val] Client {ctx.rank} Epoch {epoch} | MAE: {final_val_mae_norm:.4f} | RMSE: {final_val_rmse_norm:.4f}")
 
 
-                is_best, should_stop = stopper.check_and_sync(float(final_val_mae_norm))
+                is_best, should_stop = stopper.check_and_sync(val_mae_raw)
                 if is_best:
                     best_norm_mae = final_val_mae_norm
                     best_epoch = epoch
@@ -4169,7 +3954,7 @@ def train_fedmetro_fixed(ctx):
 
     acc_mae = test_metrics["mae"]
     acc_rmse = test_metrics["rmse"]
-    acc_mape = test_metrics["mape"]
+    acc_wape = test_metrics["wape"]
     dataset_client_name = f"{args.dataset_name}_client{ctx.rank}"
 
     step_comm = args.batch_size * args.node_emb_dim * args.poly_k * args.hidden_dim * 2 * STEPS_PER_EPOCH
@@ -4237,12 +4022,12 @@ def train_fedmetro_fixed(ctx):
         acc_mae=round(acc_mae, 4),
         acc_mse=round(acc_rmse**2, 4),
         acc_rmse=round(acc_rmse, 4),
-        acc_mape=round(acc_mape, 4),
+        acc_wape=round(acc_wape, 4),
         acc_elements=test_metrics["elements"],
         acc_abs_error_sum=round(test_metrics["abs_error_sum"], 4),
         acc_sq_error_sum=round(test_metrics["sq_error_sum"], 4),
-        acc_mape_error_sum=round(test_metrics["mape_error_sum"], 4),
-        acc_mape_elements=test_metrics["mape_elements"],
+        acc_wape_numerator=test_metrics["wape_numerator"],
+        acc_abs_target_sum=test_metrics["abs_target_sum"],
         eff_train_time=round(total_train_time, 2),
         eff_val_time=round(total_val_time / max(actual_epochs, 1), 4),
         eff_test_time=round(eff_test_time, 4),
@@ -4384,12 +4169,12 @@ def train_fedmetro(ctx):
                 total_val_time += (time.time() - val_start)
                 print(f"   ---> [SFL validation] Client {ctx.rank} Epoch {epoch} | Norm MAE: {norm_val_mae:.4f} | Norm RMSE: {norm_val_rmse:.4f}")
 
-                if norm_val_mae < best_norm_mae:
+                is_best, should_stop = stopper.check_and_sync(val_metrics["mae"])
+                if is_best:
                     best_norm_mae = norm_val_mae
                     best_epoch = epoch
                     best_model_wts = copy.deepcopy(model.state_dict())
-
-                if stopper.check_and_sync(norm_val_mae):
+                if should_stop:
                     print(f"Rank {ctx.rank}: received global early-stop signal.")
                     raise EarlyStopSignal("triggered early stopping")
 
@@ -4404,12 +4189,12 @@ def train_fedmetro(ctx):
                 total_val_time += (time.time() - val_start)
                 print(f"   ---> [SFL validation] Client {ctx.rank} Epoch {epoch} | Norm MAE: {norm_val_mae:.4f} | Norm RMSE: {norm_val_rmse:.4f}")
 
-                if norm_val_mae < best_norm_mae:
+                is_best, should_stop = stopper.check_and_sync(val_metrics["mae"])
+                if is_best:
                     best_norm_mae = norm_val_mae
                     best_epoch = epoch
                     best_model_wts = copy.deepcopy(model.state_dict())
-
-                if stopper.check_and_sync(norm_val_mae):
+                if should_stop:
                     print(f"Rank {ctx.rank}: received global early-stop signal.")
                     raise EarlyStopSignal("triggered early stopping")
 
@@ -4419,6 +4204,7 @@ def train_fedmetro(ctx):
                 continue
                 model.eval()
                 val_mae_norm, val_rmse_norm = 0.0, 0.0
+                val_abs_raw = 0.0
                 total_val_elements = 0
                 
                 with torch.no_grad():
@@ -4436,23 +4222,25 @@ def train_fedmetro(ctx):
                         y_cpu = y_val.cpu().numpy()
                         pred_cpu = pred_val.cpu().numpy()
                         val_mae_norm += np.sum(np.abs(y_cpu - pred_cpu))
+                        val_abs_raw += raw_absolute_error_sum(pred_cpu, y_cpu, scaler)
                         val_rmse_norm += np.sum((y_cpu - pred_cpu) ** 2)
                         total_val_elements += y_val.numel()
                         
                 final_val_mae_norm = val_mae_norm / total_val_elements
+                val_mae_raw = val_abs_raw / max(total_val_elements, 1)
                 final_val_rmse_norm = math.sqrt(val_rmse_norm / total_val_elements)
                 total_val_time += (time.time() - epoch_val_start)
                 
                 # 【约束 2 满足】：打印归一化验证指标
                 print(f"   ---> [验证结果(归一化)] Client {ctx.rank} Epoch {epoch} | MAE: {final_val_mae_norm:.4f} | RMSE: {final_val_rmse_norm:.4f}")
 
-                if final_val_mae_norm < best_norm_mae:
+                
+                # 早停裁判 (基于归一化 MAE 判断)
+                is_best, should_stop = stopper.check_and_sync(val_mae_raw)
+                if is_best:
                     best_norm_mae = final_val_mae_norm
                     best_epoch = epoch
                     best_model_wts = copy.deepcopy(model.state_dict())
-                
-                # 早停裁判 (基于归一化 MAE 判断)
-                should_stop = stopper.check_and_sync(float(final_val_mae_norm))
                 if should_stop:
                     print(f"Rank {ctx.rank}: 🛑 收到全局早停信号，在第 {actual_epochs} 轮跳出循环！")
                     raise EarlyStopSignal("触发早停机制")
@@ -4484,8 +4272,8 @@ def train_fedmetro(ctx):
         test_start_t = time.time()
         
         model.eval()
-        test_mae_real, test_rmse_real, test_mape_real = 0.0, 0.0, 0.0
-        total_test_elements, valid_mape_count = 0, 0
+        test_mae_real, test_rmse_real, test_wape_real = 0.0, 0.0, 0.0
+        total_test_elements, valid_abs_target_sum = 0, 0
         
         with torch.no_grad():
             for x_test, y_test in test_loader:
@@ -4507,15 +4295,12 @@ def train_fedmetro(ctx):
                 total_test_elements += y_real.size
                 
                 # 过滤无客流/无车流的数据点 (物理值 < 0.5 视为 0)
-                mask = y_real > 0.5
-                if np.sum(mask) > 0:
-                    test_mape_real += np.sum(np.abs(y_real[mask] - pred_real[mask]) / y_real[mask])
-                    valid_mape_count += np.sum(mask)
-                    
+                test_wape_real += sum_abs(y_real - pred_real)
+                valid_abs_target_sum += sum_abs(y_real)
         # 计算真实的物理指标
         acc_mae = test_mae_real / total_test_elements
         acc_rmse = math.sqrt(test_rmse_real / total_test_elements)
-        acc_mape = (test_mape_real / valid_mape_count) * 100 if valid_mape_count > 0 else 0.0
+        acc_wape = (test_wape_real / valid_abs_target_sum) * 100 if valid_abs_target_sum > 0 else float("nan")
         eff_test_time = time.time() - test_start_t
         
        
@@ -4547,6 +4332,7 @@ def train_fedmetro(ctx):
 
         # 写入最终 CSV
         log_experiment_results(
+            acc_wape_numerator=test_wape_real * 100.0, acc_abs_target_sum=valid_abs_target_sum,
             model_name="FedMetro", 
             dataset_client=dataset_client_name, 
             feature_type=args.feature_type,
@@ -4554,7 +4340,7 @@ def train_fedmetro(ctx):
             acc_mae=round(final_metrics["client_mae"], 4), 
             acc_mse=round(final_metrics["client_mse"], 4), 
             acc_rmse=round(final_metrics["client_rmse"], 4), 
-            acc_mape=round(final_metrics["client_mape"], 4),
+            acc_wape=round(final_metrics["client_wape"], 4),
             eff_train_time=round(total_train_time, 2), 
             eff_val_time=round(total_val_time / actual_epochs, 4) if actual_epochs > 0 else 0.0,
             eff_test_time=round(eff_test_time, 4),
@@ -4610,6 +4396,7 @@ def train_stfam_task(ctx):
             list(global_2d_cnn.parameters()) + list(global_1d_cnn.parameters()),
             lr=args.stfam_cnn_lr,
         )
+        enable_p90_gradient_clipping(optimizer_global, "STFAM server autoencoders")
         mse_loss = torch.nn.MSELoss()
 
         D_input = D_tensor.to(args.device).unsqueeze(0)    
@@ -4715,12 +4502,14 @@ def train_stfam_task(ctx):
             out_channels=out_channels
         ).to(args.device)
         
+        tuned_lr = getattr(args, "benchmark_lr_value", None)
         optimizer = torch.optim.Adam([
-            {"params": client_model.local_lstm.parameters(), "lr": args.stfam_lstm_lr},
-            {"params": client_model.local_cnn.parameters(), "lr": args.stfam_cnn_lr},
+            {"params": client_model.local_lstm.parameters(), "lr": tuned_lr or args.stfam_lstm_lr},
+            {"params": client_model.local_cnn.parameters(), "lr": tuned_lr or args.stfam_cnn_lr},
             {"params": list(client_model.fusion.parameters()) + list(client_model.predictor.parameters()), "lr": args.lr},
         ], weight_decay=args.wd)
 
+        enable_p90_gradient_clipping(optimizer, f"STFAM rank={ctx.rank} client")
         return train_stfam(ctx, client_model, optimizer, stfam_train_loader, stfam_val_loader, stfam_test_loader, loss_func, scaler, args)
 
 
@@ -4823,6 +4612,7 @@ def train_fedostc_task(ctx, args, get_setting):
             pred_steps=args.t_out
         ).to(args.device)
         optimizer_server = torch.optim.Adam(server_model.gat.parameters(), lr=args.lr)
+        enable_p90_gradient_clipping(optimizer_server, "FedOSTC server GAT")
         ostc_period = 12
         ostc_history = []
 
@@ -5135,6 +4925,7 @@ def train_fedostc_task(ctx, args, get_setting):
                 model.eval()
                 val_start = time.time()
                 val_mae, val_rmse, total_val_elements = 0.0, 0.0, 0
+                val_abs_raw = 0.0
 
                 with torch.no_grad():
                     for i, (x_val, y_val) in enumerate(val_loader):
@@ -5186,10 +4977,12 @@ def train_fedostc_task(ctx, args, get_setting):
                         pred_cpu = pred_val.detach().cpu().numpy()
 
                         val_mae += np.sum(np.abs(y_cpu - pred_cpu))
+                        val_abs_raw += raw_absolute_error_sum(pred_cpu, y_cpu, scaler)
                         val_rmse += np.sum((y_cpu - pred_cpu) ** 2)
                         total_val_elements += y_val.numel()
 
                 norm_val_mae = val_mae / total_val_elements
+                val_mae_raw = val_abs_raw / max(total_val_elements, 1)
                 norm_val_rmse = math.sqrt(val_rmse / total_val_elements)
                 total_val_time += (time.time() - val_start)
 
@@ -5199,7 +4992,7 @@ def train_fedostc_task(ctx, args, get_setting):
                 )
 
                 # 上报本地验证 MAE
-                ctx.arbiter.put(f"local_val_mae_{epoch}", float(norm_val_mae))
+                ctx.arbiter.put(f"local_val_mae_{epoch}", val_mae_raw)
 
                 sync_info = ctx.arbiter.get(f"val_sync_{epoch}")
                 if isinstance(sync_info, list):
@@ -5262,6 +5055,7 @@ def train_fedostc_task(ctx, args, get_setting):
                 all_val_mae = [val_guest] + val_hosts
 
                 global_val_mae = float(sum(all_val_mae) / len(all_val_mae))
+                record_validation(epoch + 1, all_val_mae)
 
                 if global_val_mae < global_best_norm_mae - min_delta:
                     global_best_norm_mae = global_val_mae
@@ -5320,8 +5114,8 @@ def train_fedostc_task(ctx, args, get_setting):
         synchronize_cuda_for_timing(args.device)
         test_start_t = time.perf_counter()
 
-        test_mae, test_rmse, test_mape = 0.0, 0.0, 0.0
-        test_elements, valid_mape_count = 0, 0
+        test_mae, test_rmse, test_wape = 0.0, 0.0, 0.0
+        test_elements, valid_abs_target_sum = 0, 0
 
         with torch.no_grad():
             for i, (x_test, y_test) in enumerate(test_loader):
@@ -5377,15 +5171,13 @@ def train_fedostc_task(ctx, args, get_setting):
                 test_rmse += np.sum((y_real - pred_real) ** 2)
                 test_elements += y_real.size
 
-                mask = y_real > 0.5
-                if np.sum(mask) > 0:
-                    test_mape += np.sum(np.abs(y_real[mask] - pred_real[mask]) / y_real[mask])
-                    valid_mape_count += np.sum(mask)
+                test_wape += sum_abs(y_real - pred_real)
+                valid_abs_target_sum += sum_abs(y_real)
 
         acc_mae = test_mae / test_elements
         acc_rmse = math.sqrt(test_rmse / test_elements)
         acc_mse = acc_rmse ** 2
-        acc_mape = (test_mape / valid_mape_count) * 100 if valid_mape_count > 0 else 0.0
+        acc_wape = (test_wape / valid_abs_target_sum) * 100 if valid_abs_target_sum > 0 else float("nan")
         synchronize_cuda_for_timing(args.device)
         eff_test_time = time.perf_counter() - test_start_t
         print(
@@ -5420,12 +5212,13 @@ def train_fedostc_task(ctx, args, get_setting):
             print(f"Rank {ctx.rank}: FLOPs 探测失败，设为 0.0。原因: {e}")
 
         if args.node_clients:
-            return (best_epoch, acc_mae, acc_rmse, acc_mape, "", "", "", "", "",
+            return (best_epoch, acc_mae, acc_rmse, acc_wape, test_elements, test_mae, test_rmse, test_wape * 100.0, valid_abs_target_sum,
                     total_train_time, total_val_time / max(actual_epochs, 1),
                     eff_test_time, eff_comm_size_mb, actual_epochs, eff_flops)
 
         dataset_client_name = f"{args.dataset_name}_client{ctx.rank}"
         log_experiment_results(
+            acc_wape_numerator=test_wape * 100.0, acc_abs_target_sum=valid_abs_target_sum,
             model_name="FedOSTC",
             dataset_client=dataset_client_name,
             feature_type=args.feature_type,
@@ -5433,7 +5226,7 @@ def train_fedostc_task(ctx, args, get_setting):
             acc_mae=round(acc_mae, 4),
             acc_mse=round(acc_mse, 4),
             acc_rmse=round(acc_rmse, 4),
-            acc_mape=round(acc_mape, 4),
+            acc_wape=round(acc_wape, 4),
             eff_train_time=round(total_train_time, 2),
             eff_val_time=round(total_val_time / max(actual_epochs, 1), 4),
             eff_test_time=round(eff_test_time, 4),
@@ -5645,6 +5438,7 @@ def train_fedstg(ctx, args=args):
             beta=getattr(args, 'fedstg_beta', 0.5)
         ).to(args.device)
         optimizer_server = torch.optim.Adam(server_model.parameters(), lr=args.lr)
+        enable_p90_gradient_clipping(optimizer_server, "FedSTG server")
         server_best_wts = None
         
     else:
@@ -5726,7 +5520,6 @@ def train_fedstg(ctx, args=args):
                     g_htau = g_htau.to(args.device)
                     h_tau.backward(g_htau)
                     
-                    torch.nn.utils.clip_grad_norm_(manager.model.parameters(), max_norm=5.0)
                     manager.optimizer.step()
                     epoch_loss += loss.item()
                     epoch_reg += reg_loss.item()
@@ -5808,6 +5601,7 @@ def train_fedstg(ctx, args=args):
             if not ctx.is_on_arbiter:
                 manager.model.eval()
                 val_mae, val_rmse, val_elements = 0.0, 0.0, 0
+                val_abs_raw = 0.0
                 val_start_t = time.time()
                 
                 with torch.no_grad():
@@ -5830,17 +5624,19 @@ def train_fedstg(ctx, args=args):
 
                         y_cpu, pred_cpu = y.cpu().numpy(), pred.cpu().numpy()
                         val_mae += np.sum(np.abs(y_cpu - pred_cpu))
+                        val_abs_raw += raw_absolute_error_sum(pred_cpu, y_cpu, scaler)
                         val_rmse += np.sum((y_cpu - pred_cpu) ** 2)
                         val_elements += y.numel()
 
                 total_val_time += (time.time() - val_start_t)
                 norm_val_mae = val_mae / val_elements
+                val_mae_raw = val_abs_raw / max(val_elements, 1)
                 norm_val_rmse = math.sqrt(val_rmse / val_elements)
                 
                 print(f"   ---> [验证集] Client {ctx.rank} Epoch {epoch} | Norm MAE: {norm_val_mae:.4f} | Norm RMSE: {norm_val_rmse:.4f}")
 
-                is_best, should_stop = (node_stopper.step(epoch, norm_val_mae)
-                                        if node_stopper else stopper.check_and_sync(norm_val_mae))
+                is_best, should_stop = (node_stopper.step(epoch, val_mae_raw)
+                                        if node_stopper else stopper.check_and_sync(val_mae_raw))
 
                 if is_best:
                     best_norm_mae, best_epoch = norm_val_mae, epoch
@@ -5902,8 +5698,8 @@ def train_fedstg(ctx, args=args):
         manager.model.eval()
         synchronize_cuda_for_timing(args.device)
         test_start_t = time.perf_counter()
-        test_mae, test_rmse, test_mape = 0.0, 0.0, 0.0
-        test_elements, valid_mape_count = 0, 0
+        test_mae, test_rmse, test_wape = 0.0, 0.0, 0.0
+        test_elements, valid_abs_target_sum = 0, 0
         
         with torch.no_grad():
             for i, (x, y) in enumerate(test_loader):
@@ -5930,15 +5726,13 @@ def train_fedstg(ctx, args=args):
                 test_rmse += np.sum((y_real - pred_real) ** 2)
                 test_elements += y_real.size
                 
-                mask = y_real > 0.5
-                if np.sum(mask) > 0:
-                    test_mape += np.sum(np.abs(y_real[mask] - pred_real[mask]) / y_real[mask])
-                    valid_mape_count += np.sum(mask)
+                test_wape += sum_abs(y_real - pred_real)
+                valid_abs_target_sum += sum_abs(y_real)
 
         acc_mae = round(test_mae / test_elements, 4)
         acc_rmse = round(math.sqrt(test_rmse / test_elements), 4)
         acc_mse = round(acc_rmse ** 2, 4)
-        acc_mape = round((test_mape / valid_mape_count) * 100 if valid_mape_count > 0 else 0.0, 4)
+        acc_wape = round((test_wape / valid_abs_target_sum) * 100 if valid_abs_target_sum > 0 else float("nan"), 4)
         synchronize_cuda_for_timing(args.device)
         eff_test_time = round(time.perf_counter() - test_start_t, 4)
         print(
@@ -5984,9 +5778,9 @@ def train_fedstg(ctx, args=args):
         except Exception: pass
 
         if node_stopper:
-            return (best_epoch, acc_mae, acc_rmse, acc_mape, test_elements,
-                    float(test_mae), float(test_rmse), float(test_mape * 100.0),
-                    int(valid_mape_count), total_train_time,
+            return (best_epoch, acc_mae, acc_rmse, acc_wape, test_elements,
+                    float(test_mae), float(test_rmse), float(test_wape * 100.0),
+                    float(valid_abs_target_sum), total_train_time,
                     total_val_time / max(actual_epochs, 1), eff_test_time,
                     eff_comm_size_mb, actual_epochs, eff_flops)
 
@@ -5995,12 +5789,12 @@ def train_fedstg(ctx, args=args):
             dataset_client=f"{args.dataset_name}_client{ctx.rank}", 
             feature_type=args.feature_type,
             best_epoch=best_epoch + 1, 
-            acc_mae=acc_mae, acc_mse=acc_mse, acc_rmse=acc_rmse, acc_mape=acc_mape,
+            acc_mae=acc_mae, acc_mse=acc_mse, acc_rmse=acc_rmse, acc_wape=acc_wape,
             acc_elements=test_elements,
             acc_abs_error_sum=float(test_mae),
             acc_sq_error_sum=float(test_rmse),
-            acc_mape_error_sum=float(test_mape * 100.0),
-            acc_mape_elements=int(valid_mape_count),
+            acc_wape_numerator=float(test_wape * 100.0),
+            acc_abs_target_sum=float(valid_abs_target_sum),
             eff_train_time=round(total_train_time, 2), 
             eff_val_time=round(total_val_time / max(actual_epochs, 1), 4), 
             eff_test_time=eff_test_time, 
@@ -6432,6 +6226,7 @@ def train_fedgode(ctx):
                 model.eval()
                 val_start = time.time()
                 val_mae, val_rmse = 0.0, 0.0
+                val_abs_raw = 0.0
                 val_elements = 0
                 
                 with torch.no_grad():
@@ -6447,10 +6242,12 @@ def train_fedgode(ctx):
                         # 【约束 2】验证过程不进行 inverse_transform，直接计算归一化误差
                         y_cpu, pred_cpu = y.cpu().numpy(), pred.cpu().numpy()
                         val_mae += np.sum(np.abs(y_cpu - pred_cpu))
+                        val_abs_raw += raw_absolute_error_sum(pred_cpu, y_cpu, scaler)
                         val_rmse += np.sum((y_cpu - pred_cpu)**2)
                         val_elements += y.numel()
                         
                 norm_mae = val_mae / val_elements
+                val_mae_raw = val_abs_raw / max(val_elements, 1)
                 norm_rmse = math.sqrt(val_rmse / val_elements)
                 total_val_time += (time.time() - val_start)
                 
@@ -6462,8 +6259,8 @@ def train_fedgode(ctx):
                 actual_epochs = epoch + 1
                 
                 # 调用早停器
-                is_best, should_stop = (node_stopper.step(epoch, norm_mae) if node_stopper
-                                        else stopper.check_and_sync(norm_mae))
+                is_best, should_stop = (node_stopper.step(epoch, val_mae_raw) if node_stopper
+                                        else stopper.check_and_sync(val_mae_raw))
                 if not node_stopper:
                     ctx.arbiter.put(f"fedgode_stop_{epoch}", should_stop)
                 if is_best:
@@ -6568,8 +6365,8 @@ def train_fedgode(ctx):
         print(f"Rank {ctx.rank}: 🚀 启动最终物理尺度 Test 评估...")
         model.eval()
         test_start = time.time()
-        test_mae, test_rmse, test_mape = 0.0, 0.0, 0.0
-        test_elements, valid_mape_count = 0, 0
+        test_mae, test_rmse, test_wape = 0.0, 0.0, 0.0
+        test_elements, valid_abs_target_sum = 0, 0
         
         with torch.no_grad():
             for i, (x, y) in enumerate(test_loader):
@@ -6589,15 +6386,12 @@ def train_fedgode(ctx):
                 test_rmse += np.sum((y_real - pred_real)**2)
                 test_elements += y_real.size
                 
-                mask = y_real > 0.5
-                if np.sum(mask) > 0:
-                    test_mape += np.sum(np.abs(y_real[mask] - pred_real[mask]) / y_real[mask])
-                    valid_mape_count += np.sum(mask)
-                    
+                test_wape += sum_abs(y_real - pred_real)
+                valid_abs_target_sum += sum_abs(y_real)
         acc_mae = test_mae / test_elements
         acc_rmse = math.sqrt(test_rmse / test_elements)
         acc_mse = acc_rmse**2
-        acc_mape = (test_mape / valid_mape_count * 100) if valid_mape_count > 0 else 0.0
+        acc_wape = (test_wape / valid_abs_target_sum * 100) if valid_abs_target_sum > 0 else float("nan")
         eff_test_time = time.time() - test_start
         
         # 【约束 1 & 4】统一通信量口径：按实际轮数 actual_epochs 计算 (上传 + 下发 乘以 2)
@@ -6618,13 +6412,14 @@ def train_fedgode(ctx):
             print(f"Rank {ctx.rank}: FLOPs 计算失败: {e}")
             
         if args.node_clients:
-            return (best_epoch, acc_mae, acc_rmse, acc_mape, test_elements,
-                    test_mae, test_rmse, test_mape * 100.0, valid_mape_count,
+            return (best_epoch, acc_mae, acc_rmse, acc_wape, test_elements,
+                    test_mae, test_rmse, test_wape * 100.0, valid_abs_target_sum,
                     total_train_time, total_val_time / max(actual_epochs, 1),
                     eff_test_time, eff_comm_mb, actual_epochs, eff_flops)
 
         # 【约束 3】写入 CSV 的全部是物理反归一化后的数据
         log_experiment_results(
+            acc_wape_numerator=test_wape * 100.0, acc_abs_target_sum=valid_abs_target_sum,
             model_name=args.model,
             dataset_client=f"{args.dataset_name}_client{ctx.rank}",
             feature_type=args.feature_type,
@@ -6632,7 +6427,7 @@ def train_fedgode(ctx):
             acc_mae=round(acc_mae, 4),
             acc_mse=round(acc_mse, 4),
             acc_rmse=round(acc_rmse, 4),
-            acc_mape=round(acc_mape, 4),
+            acc_wape=round(acc_wape, 4),
             eff_train_time=round(total_train_time, 2),
             eff_val_time=round(total_val_time / max(actual_epochs, 1), 4),
             eff_test_time=round(eff_test_time, 4),
@@ -6772,8 +6567,8 @@ def _evaluate_sfl_loader(model, loader, scaler, device):
     total_abs = 0.0
     total_sq = 0.0
     total_elements = 0
-    total_mape = 0.0
-    total_mape_elements = 0
+    total_wape = 0.0
+    total_abs_target_sum = 0
 
     with torch.no_grad():
         for x_val, y_val in loader:
@@ -6798,10 +6593,8 @@ def _evaluate_sfl_loader(model, loader, scaler, device):
             y_real = scaler.inverse_transform(y_val).detach().cpu().numpy()
             pred_real = scaler.inverse_transform(pred_val).detach().cpu().numpy()
             diff_real = pred_real - y_real
-            mask = y_real > 0.5
-            if np.any(mask):
-                total_mape += (np.abs(diff_real[mask]) / y_real[mask]).sum() * 100.0
-                total_mape_elements += int(mask.sum())
+            total_wape += sum_abs(diff_real) * 100.0
+            total_abs_target_sum += sum_abs(y_real)
 
     mse = total_sq / max(total_elements, 1)
     return {
@@ -6810,12 +6603,12 @@ def _evaluate_sfl_loader(model, loader, scaler, device):
         "client_mae": (total_abs / max(total_elements, 1)) * scaler.metrics_coef,
         "client_mse": mse * (scaler.metrics_coef ** 2),
         "client_rmse": math.sqrt(mse) * scaler.metrics_coef,
-        "client_mape": (total_mape / total_mape_elements) if total_mape_elements > 0 else 0.0,
+        "client_wape": (total_wape / total_abs_target_sum) if total_abs_target_sum > 0 else float("nan"),
         "elements": int(total_elements),
         "abs_error_sum": float(total_abs * scaler.metrics_coef),
         "sq_error_sum": float(total_sq * (scaler.metrics_coef ** 2)),
-        "mape_error_sum": float(total_mape),
-        "mape_elements": int(total_mape_elements),
+        "wape_numerator": float(total_wape),
+        "abs_target_sum": float(total_abs_target_sum),
     }
 
 
@@ -6995,8 +6788,6 @@ def train_sfl(ctx):
                     loss = base_loss + reg_loss
                     loss.backward()
                     
-                    # 加上梯度裁剪作为安全带
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
                     optimizer.step()
                     epoch_loss += loss.item()
                     epoch_reg += reg_loss.item()
@@ -7048,6 +6839,7 @@ def train_sfl(ctx):
                 model.eval()
                 val_start = time.time()
                 val_mae, val_rmse = 0.0, 0.0
+                val_abs_raw = 0.0
                 total_val_elements = 0
                 
                 with torch.no_grad():
@@ -7063,18 +6855,20 @@ def train_sfl(ctx):
                         
                         y_cpu, pred_cpu = y_val.cpu().numpy(), pred_val.cpu().numpy()
                         val_mae += np.sum(np.abs(y_cpu - pred_cpu))
+                        val_abs_raw += raw_absolute_error_sum(pred_cpu, y_cpu, scaler)
                         val_rmse += np.sum((y_cpu - pred_cpu) ** 2)
                         total_val_elements += y_val.numel()
 
                 norm_val_mae = val_mae / total_val_elements
+                val_mae_raw = val_abs_raw / max(total_val_elements, 1)
                 norm_val_rmse = math.sqrt(val_rmse / total_val_elements)
                 total_val_time += (time.time() - val_start)
                 
                 print(f"   ---> [SFL 验证结果] Client {ctx.rank} Epoch {epoch} | Norm MAE: {norm_val_mae:.4f} | Norm RMSE: {norm_val_rmse:.4f}")
 
                 
-                is_best, should_stop = (node_stopper.step(epoch, norm_val_mae) if node_stopper
-                                        else stopper.check_and_sync(norm_val_mae))
+                is_best, should_stop = (node_stopper.step(epoch, val_mae_raw) if node_stopper
+                                        else stopper.check_and_sync(val_mae_raw))
                 if is_best:
                     best_norm_mae = norm_val_mae
                     best_epoch = epoch
@@ -7108,9 +6902,9 @@ def train_sfl(ctx):
 
         if node_stopper:
             return (best_epoch, final_metrics["client_mae"], final_metrics["client_rmse"],
-                    final_metrics["client_mape"], final_metrics["elements"],
+                    final_metrics["client_wape"], final_metrics["elements"],
                     final_metrics["abs_error_sum"], final_metrics["sq_error_sum"],
-                    final_metrics["mape_error_sum"], final_metrics["mape_elements"],
+                    final_metrics["wape_numerator"], final_metrics["abs_target_sum"],
                     total_train_time, total_val_time / max(actual_epochs, 1), eff_test_time,
                     sfl_comm_params * 4 * actual_epochs / (1024 * 1024), actual_epochs, eff_flops)
 
@@ -7122,7 +6916,7 @@ def train_sfl(ctx):
             acc_mae=round(final_metrics["client_mae"], 4), 
             acc_mse=round(final_metrics["client_mse"], 4), 
             acc_rmse=round(final_metrics["client_rmse"], 4), 
-            acc_mape=round(final_metrics["client_mape"], 4),
+            acc_wape=round(final_metrics["client_wape"], 4),
             eff_train_time=round(total_train_time, 2), 
             eff_val_time=round(total_val_time / actual_epochs, 4) if actual_epochs > 0 else 0.0,
             eff_test_time=eff_test_time, 
@@ -7132,8 +6926,8 @@ def train_sfl(ctx):
             acc_elements=final_metrics["elements"],
             acc_abs_error_sum=round(final_metrics["abs_error_sum"], 6),
             acc_sq_error_sum=round(final_metrics["sq_error_sum"], 6),
-            acc_mape_error_sum=round(final_metrics["mape_error_sum"], 6),
-            acc_mape_elements=final_metrics["mape_elements"],
+            acc_wape_numerator=final_metrics["wape_numerator"],
+            acc_abs_target_sum=final_metrics["abs_target_sum"],
             dp_noise=getattr(args, 'dp_noise', 0.0)
         )
         print(f"Client {ctx.rank} SFL metrics recorded with both client/sample MAE.", flush=True)
@@ -7441,6 +7235,7 @@ def train_fuels(ctx, args=args):
                 model.eval()
                 val_start_time = time.time()
                 val_mae, val_rmse, val_elements = 0.0, 0.0, 0
+                val_abs_raw = 0.0
 
                 with torch.no_grad():
                     for batch in val_loader:
@@ -7456,10 +7251,12 @@ def train_fuels(ctx, args=args):
                         pred_cpu = pred_val.cpu().numpy()
 
                         val_mae += np.sum(np.abs(y_cpu - pred_cpu))
+                        val_abs_raw += raw_absolute_error_sum(pred_cpu, y_cpu, scaler)
                         val_rmse += np.sum((y_cpu - pred_cpu) ** 2)
                         val_elements += y_val.numel()
 
                 norm_val_mae = val_mae / max(val_elements, 1)
+                val_mae_raw = val_abs_raw / max(val_elements, 1)
                 norm_val_rmse = math.sqrt(val_rmse / max(val_elements, 1))
 
                 epoch_val_time = time.time() - val_start_time
@@ -7471,8 +7268,8 @@ def train_fuels(ctx, args=args):
                 )
 
 
-                is_best, should_stop = (node_stopper.step(epoch, norm_val_mae) if node_stopper
-                                        else stopper.check_and_sync(norm_val_mae))
+                is_best, should_stop = (node_stopper.step(epoch, val_mae_raw) if node_stopper
+                                        else stopper.check_and_sync(val_mae_raw))
                 if is_best:
                     best_norm_mae = norm_val_mae
                     best_epoch = epoch
@@ -7575,8 +7372,8 @@ def train_fuels(ctx, args=args):
 
         total_abs_error_sum = 0.0
         total_sq_error_sum = 0.0
-        total_mape_error_sum = 0.0
-        valid_mape_count = 0  # 关键修复：MAPE 只除有效样本数
+        total_wape_numerator = 0.0
+        valid_abs_target_sum = 0  # 关键修复：WAPE 只除有效样本数
 
         with torch.no_grad():
             total_elements_test = 0
@@ -7597,15 +7394,13 @@ def train_fuels(ctx, args=args):
                 total_sq_error_sum += float(np.sum(diff ** 2))
                 total_elements_test += int(y_real.size)
 
-                mask = y_real > 0.5
-                if np.sum(mask) > 0:
-                    total_mape_error_sum += float(np.sum(np.abs(diff[mask]) / y_real[mask]) * 100.0)
-                    valid_mape_count += np.sum(mask)
+                total_wape_numerator += sum_abs(diff) * 100.0
+                valid_abs_target_sum += sum_abs(y_real)
 
         acc_mae = total_abs_error_sum / max(total_elements_test, 1)
         acc_mse = total_sq_error_sum / max(total_elements_test, 1)
         acc_rmse = math.sqrt(acc_mse)
-        acc_mape = (total_mape_error_sum / valid_mape_count) if valid_mape_count > 0 else 0.0
+        acc_wape = (total_wape_numerator / valid_abs_target_sum) if valid_abs_target_sum > 0 else float("nan")
 
         eff_test_time = time.time() - test_start_time
         eff_train_time = total_train_time
@@ -7629,9 +7424,9 @@ def train_fuels(ctx, args=args):
         dataset_client_name = f"{args.dataset_name}_client{ctx.rank}"
 
         if node_stopper:
-            return (best_epoch, acc_mae, acc_rmse, acc_mape, total_elements_test,
-                    total_abs_error_sum, total_sq_error_sum, total_mape_error_sum,
-                    int(valid_mape_count), eff_train_time, eff_val_time, eff_test_time,
+            return (best_epoch, acc_mae, acc_rmse, acc_wape, total_elements_test,
+                    total_abs_error_sum, total_sq_error_sum, total_wape_numerator,
+                    float(valid_abs_target_sum), eff_train_time, eff_val_time, eff_test_time,
                     eff_comm_size_mb, actual_epochs_ran, eff_flops)
 
         log_experiment_results(
@@ -7642,7 +7437,7 @@ def train_fuels(ctx, args=args):
             acc_mae=round(acc_mae, 4),
             acc_mse=round(acc_mse, 4),
             acc_rmse=round(acc_rmse, 4),
-            acc_mape=round(acc_mape, 4),
+            acc_wape=round(acc_wape, 4),
             eff_train_time=round(eff_train_time, 2),
             eff_val_time=round(eff_val_time, 4),
             eff_test_time=round(eff_test_time, 4),
@@ -7652,8 +7447,8 @@ def train_fuels(ctx, args=args):
             acc_elements=total_elements_test,
             acc_abs_error_sum=round(total_abs_error_sum, 4),
             acc_sq_error_sum=round(total_sq_error_sum, 4),
-            acc_mape_error_sum=round(total_mape_error_sum, 4),
-            acc_mape_elements=int(valid_mape_count),
+            acc_wape_numerator=total_wape_numerator,
+            acc_abs_target_sum=float(valid_abs_target_sum),
             dp_noise=getattr(args, 'dp_noise', 0.0)
         )
 
@@ -7801,7 +7596,7 @@ def train_fedstn(ctx):
         ctx.arbiter.put("steps_val", len(val_loader))
         ctx.arbiter.put("steps_test", len(test_loader))
         
-        best_mae, best_rmse, best_mape, best_epoch = float('inf'), float('inf'), float('inf'), -1
+        best_mae, best_rmse, best_wape, best_epoch = float('inf'), float('inf'), float('inf'), -1
         if resume_checkpoint is not None:
             best_epoch = int(resume_checkpoint.get("epoch", -1))
             best_mae = float(resume_checkpoint.get("global_val_mae", float('inf')))
@@ -7924,8 +7719,9 @@ def train_fedstn(ctx):
                 # ================= 评估逻辑 =================
                 model.eval()
                 val_start_t = time.time()
-                val_loss, val_mae, val_rmse, val_mape = 0.0, 0.0, 0.0, 0.0
-                total_elements, valid_mape_count = 0, 0
+                val_loss, val_mae, val_rmse, val_wape = 0.0, 0.0, 0.0, 0.0
+                val_abs_raw = 0.0
+                total_elements, valid_abs_target_sum = 0, 0
                 
                 with torch.no_grad():
                     for i, batch in enumerate(val_loader):
@@ -7967,24 +7763,26 @@ def train_fedstn(ctx):
                         pred_norm = pred_val.cpu().numpy()
 
                         val_mae += np.sum(np.abs(y_norm - pred_norm))
+                        val_abs_raw += raw_absolute_error_sum(pred_norm, y_norm, scaler)
                         val_rmse += np.sum((y_norm - pred_norm) ** 2)
                         total_elements += y_norm.size
 
                 # 5. 汇总结算
                 test_loss = val_loss / max(len(val_loader), 1)
                 final_mae = val_mae / total_elements
+                val_mae_raw = val_abs_raw / max(total_elements, 1)
                 final_rmse = math.sqrt(val_rmse / total_elements)
-                final_mape = 0.0 # 验证阶段不看 MAPE
+                final_wape = 0.0 # 验证阶段不看 WAPE
                 
                 total_val_time += (time.time() - val_start_t)
                 actual_epochs = epoch + 1 
                 final_mae_float = float(final_mae)
 
-                print(f"👉 [Client {ctx.rank}] Epoch {epoch} 总结 | Train Loss: {train_loss_avg:.4f} || Val MAE: {final_mae_float:.4f} | Val RMSE: {final_rmse:.4f} | Val MAPE: {final_mape:.4f}")
+                print(f"👉 [Client {ctx.rank}] Epoch {epoch} 总结 | Train Loss: {train_loss_avg:.4f} || Val MAE: {final_mae_float:.4f} | Val RMSE: {final_rmse:.4f} | Val WAPE: {final_wape:.4f}")
 
                 ctx.arbiter.put(
                     f"fedstn_val_stats_{epoch}",
-                    {"mae": final_mae_float, "elements": int(total_elements)}
+                    {"mae": val_mae_raw}
                 )
                 sync_info = ctx.arbiter.get(f"fedstn_val_sync_{epoch}")
                 sync_info = _select_rank_payload(sync_info)
@@ -7993,7 +7791,7 @@ def train_fedstn(ctx):
 
                 if sync_info["is_best"]:
                     best_mae = float(sync_info["global_val_mae"])
-                    best_rmse, best_mape = final_rmse, final_mape
+                    best_rmse, best_wape = final_rmse, final_wape
                     best_model_wts = {k: v.cpu().contiguous().clone() for k, v in model.state_dict().items()}
                     _save_fedstn_checkpoint(model, epoch, best_mae, final_mae_float)
 
@@ -8057,9 +7855,8 @@ def train_fedstn(ctx):
                 val_guest = ctx.guest.get(f"fedstn_val_stats_{epoch}")
                 val_hosts = _as_list(ctx.hosts.get(f"fedstn_val_stats_{epoch}"))
                 val_stats = [val_guest] + val_hosts
-                weighted_abs = sum(float(item["mae"]) * int(item["elements"]) for item in val_stats)
-                weighted_count = sum(int(item["elements"]) for item in val_stats)
-                global_val_mae = weighted_abs / max(weighted_count, 1)
+                global_val_mae = sum(float(item["mae"]) for item in val_stats) / len(val_stats)
+                record_validation(epoch + 1, [item["mae"] for item in val_stats])
 
                 if global_val_mae < fedstn_global_best - 1e-4:
                     fedstn_global_best = global_val_mae
@@ -8113,8 +7910,8 @@ def train_fedstn(ctx):
         model.eval()
         synchronize_cuda_for_timing(args.device)
         test_start_t = time.perf_counter()
-        test_mae, test_rmse, test_mape = 0.0, 0.0, 0.0
-        test_elements, valid_test_mape_count = 0, 0
+        test_mae, test_rmse, test_wape = 0.0, 0.0, 0.0
+        test_elements, valid_test_abs_target_sum = 0, 0
         
         with torch.no_grad():
             for i, batch in enumerate(test_loader): # 注意这里跑的是 test_loader
@@ -8153,16 +7950,14 @@ def train_fedstn(ctx):
                 test_rmse += np.sum((y_real - pred_real) ** 2)
                 test_elements += y_real.size
                 
-                mask = y_real > 0.5
-                if np.sum(mask) > 0:
-                    test_mape += np.sum(np.abs(y_real[mask] - pred_real[mask]) / y_real[mask])
-                    valid_test_mape_count += np.sum(mask)
+                test_wape += sum_abs(y_real - pred_real)
+                valid_test_abs_target_sum += sum_abs(y_real)
 
         # 结算真实物理指标
         acc_mae = round(test_mae / test_elements, 4)
         acc_rmse = round(math.sqrt(test_rmse / test_elements), 4)
         acc_mse = round(acc_rmse ** 2, 4)
-        acc_mape = round((test_mape / valid_test_mape_count) * 100.0 if valid_test_mape_count > 0 else 0.0, 4)
+        acc_wape = round((test_wape / valid_test_abs_target_sum) * 100.0 if valid_test_abs_target_sum > 0 else float("nan"), 4)
         synchronize_cuda_for_timing(args.device)
         eff_test_time = round(time.perf_counter() - test_start_t, 4)
         print(
@@ -8226,11 +8021,12 @@ def train_fedstn(ctx):
             eff_flops = 0.0
         # ========================================================    
 
-        final_csv_string = f"{args.model},{dataset_client_name},{args.feature_type},{best_epoch + 1},{acc_mae},{acc_mse},{acc_rmse},{acc_mape},{eff_train_time},{eff_val_time},{eff_test_time},{eff_comm},{actual_epochs},{eff_flops}"
-        print(f"\n📊 [最终物理指标] Model,Dataset_Client,Feature,Best_Epoch,Acc_MAE,Acc_MSE,Acc_RMSE,Acc_MAPE,Eff_TrainTime(s),Eff_ValTime(s),Eff_TestTime(s),Eff_CommSize(MB),Eff_TrainRound,Eff_FLOPs(G)")
+        final_csv_string = f"{args.model},{dataset_client_name},{args.feature_type},{best_epoch + 1},{acc_mae},{acc_mse},{acc_rmse},{acc_wape},{eff_train_time},{eff_val_time},{eff_test_time},{eff_comm},{actual_epochs},{eff_flops}"
+        print(f"\n📊 [最终物理指标] Model,Dataset_Client,Feature,Best_Epoch,Acc_MAE,Acc_MSE,Acc_RMSE,Acc_WAPE,Eff_TrainTime(s),Eff_ValTime(s),Eff_TestTime(s),Eff_CommSize(MB),Eff_TrainRound,Eff_FLOPs(G)")
         print(f"✅ {final_csv_string}\n")
         
         log_experiment_results(
+            acc_wape_numerator=test_wape * 100.0, acc_abs_target_sum=valid_test_abs_target_sum,
             model_name=args.model, 
             dataset_client=dataset_client_name, 
             feature_type=args.feature_type,
@@ -8238,7 +8034,7 @@ def train_fedstn(ctx):
             acc_mae=acc_mae, 
             acc_mse=acc_mse, 
             acc_rmse=acc_rmse, 
-            acc_mape=acc_mape,
+            acc_wape=acc_wape,
             eff_train_time=eff_train_time,
             eff_val_time=eff_val_time,
             eff_test_time=eff_test_time,
@@ -8295,28 +8091,28 @@ def _run_node_clients(ctx):
     def write_result(node, metrics):
         if args.model == "CNFGNN":
             metrics = (*metrics[:4], "", "", "", "", "", *metrics[4:])
-        (best, mae, rmse, mape, elements, abs_sum, sq_sum, mape_sum, mape_elements,
+        (best, mae, rmse, wape, elements, abs_sum, sq_sum, wape_sum, abs_target_sum,
          train_time, val_time, test_time, comm_mb, rounds, flops) = metrics
         import fcntl
         output = Path(args.privacy_result_dir)
         output.mkdir(parents=True, exist_ok=True)
         with (output / ".results.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            _write_metrics(node, best, mae, rmse, mape, elements, abs_sum, sq_sum,
-                           mape_sum, mape_elements, train_time, val_time, test_time,
+            _write_metrics(node, best, mae, rmse, wape, elements, abs_sum, sq_sum,
+                           wape_sum, abs_target_sum, train_time, val_time, test_time,
                            comm_mb, rounds, flops)
 
-    def _write_metrics(node, best, mae, rmse, mape, elements, abs_sum, sq_sum,
-                       mape_sum, mape_elements, train_time, val_time, test_time,
+    def _write_metrics(node, best, mae, rmse, wape, elements, abs_sum, sq_sum,
+                       wape_sum, abs_target_sum, train_time, val_time, test_time,
                        comm_mb, rounds, flops):
         log_experiment_results(
             model_name=args.model, dataset_client=f"{args.dataset_name}_client{node}",
             feature_type=args.feature_type, best_epoch=best + 1,
-            acc_mae=mae, acc_mse=rmse ** 2, acc_rmse=rmse, acc_mape=mape,
+            acc_mae=mae, acc_mse=rmse ** 2, acc_rmse=rmse, acc_wape=wape,
             eff_train_time=train_time, eff_val_time=val_time, eff_test_time=test_time,
             eff_comm_size_mb=comm_mb, eff_train_round=rounds, eff_flops=flops,
             acc_elements=elements, acc_abs_error_sum=abs_sum, acc_sq_error_sum=sq_sum,
-            acc_mape_error_sum=mape_sum, acc_mape_elements=mape_elements,
+            acc_wape_numerator=wape_sum, acc_abs_target_sum=abs_target_sum,
         )
 
     run_worker(ctx, assignments[ctx.rank], train, write_result,
@@ -8324,6 +8120,9 @@ def _run_node_clients(ctx):
 
 
 def run(ctx: Context):
+    args.federated_p90_gradient_clipping = True
+    if validation_trial() and not ctx.is_on_arbiter:
+        print(f"[LRTrial] rank={ctx.rank} lr={args.lr:.12g}", flush=True)
     # FATE starts a fresh interpreter for each physical worker.
     init_seed(args.seed)
     print(f"[WorkerSeed] rank={ctx.rank} seed={args.seed} before model construction", flush=True)
@@ -8423,17 +8222,17 @@ def run(ctx: Context):
                 train_ufcl_dp_task(ctx, args, get_setting)
             else:
                 (
-                    best_epoch, acc_mae, acc_rmse, acc_mape,
+                    best_epoch, acc_mae, acc_rmse, acc_wape,
                     eff_train_time, eff_val_time, eff_test_time,
                     comm_params, actual_epochs, eff_flops,
                     acc_elements, acc_abs_error_sum, acc_sq_error_sum,
-                    acc_mape_error_sum, acc_mape_elements,
+                    acc_wape_numerator, acc_abs_target_sum,
                 ) = train_ufcl_dp_task(ctx, args, get_setting)
                 log_experiment_results(
                     model_name="UFCL", dataset_client=f"{args.dataset_name}_client{ctx.rank}",
                     feature_type=args.feature_type, best_epoch=best_epoch + 1,
                     acc_mae=round(acc_mae, 4), acc_mse=round(acc_rmse ** 2, 4),
-                    acc_rmse=round(acc_rmse, 4), acc_mape=round(acc_mape, 4),
+                    acc_rmse=round(acc_rmse, 4), acc_wape=round(acc_wape, 4),
                     eff_train_time=round(eff_train_time, 2), eff_val_time=round(eff_val_time, 4),
                     eff_test_time=round(eff_test_time, 4),
                     eff_comm_size_mb=round(
@@ -8445,8 +8244,8 @@ def run(ctx: Context):
                     eff_train_round=actual_epochs, eff_flops=eff_flops,
                     acc_elements=acc_elements, acc_abs_error_sum=round(acc_abs_error_sum, 4),
                     acc_sq_error_sum=round(acc_sq_error_sum, 4),
-                    acc_mape_error_sum=round(acc_mape_error_sum, 4),
-                    acc_mape_elements=acc_mape_elements,
+                    acc_wape_numerator=acc_wape_numerator,
+                    acc_abs_target_sum=acc_abs_target_sum,
                     dp_sigma=getattr(args, 'dp_sigma', ''), dp_clip_norm=getattr(args, 'dp_clip_norm', ''),
                 )
                 print(f"[UFCL-{args.protection.upper()}] client {ctx.rank} result saved.", flush=True)
@@ -8490,9 +8289,9 @@ def run(ctx: Context):
             train_fgnneh_task(ctx, args, get_setting)
         else:
             # 接收 10 个返回值
-            (best_epoch, acc_mae, acc_rmse, acc_mape, 
+            (best_epoch, acc_mae, acc_rmse, acc_wape, 
              eff_train_time, eff_val_time, eff_test_time, 
-             actual_epochs, eff_flops, total_comm_params) = train_fgnneh_task(ctx, args, get_setting)
+             actual_epochs, eff_flops, total_comm_params, acc_wape_numerator, acc_abs_target_sum) = train_fgnneh_task(ctx, args, get_setting)
             
             dataset_client_name = f"{args.dataset_name}_client{ctx.rank}"
             
@@ -8501,6 +8300,7 @@ def run(ctx: Context):
             acc_mse = round(acc_rmse ** 2, 4)
             
             log_experiment_results(
+                acc_wape_numerator=acc_wape_numerator, acc_abs_target_sum=acc_abs_target_sum,
                 model_name=args.model, 
                 dataset_client=dataset_client_name, 
                 feature_type=args.feature_type,
@@ -8510,7 +8310,7 @@ def run(ctx: Context):
                 acc_mae=round(acc_mae, 4), 
                 acc_mse=acc_mse, 
                 acc_rmse=round(acc_rmse, 4), 
-                acc_mape=round(acc_mape, 4),
+                acc_wape=round(acc_wape, 4),
                 
                 # 效率指标 (实际耗时、通信量、早停轮数、FLOPs)
                 eff_train_time=round(eff_train_time, 2),
@@ -8537,14 +8337,15 @@ def run(ctx: Context):
             train_cnfgnn_task(ctx, args)
         else:
             # 优雅接住 10 个返回值，统一在外部处理 IO
-            (best_epoch, acc_mae, acc_rmse, acc_mape, 
+            (best_epoch, acc_mae, acc_rmse, acc_wape, 
              eff_train_time, eff_val_time, eff_test_time, 
-             eff_comm_size_mb, actual_epochs, eff_flops) = train_cnfgnn_task(ctx, args)
+             eff_comm_size_mb, actual_epochs, eff_flops, acc_wape_numerator, acc_abs_target_sum) = train_cnfgnn_task(ctx, args)
             
             dataset_client_name = f"{args.dataset_name}_client{ctx.rank}"
             acc_mse = round(acc_rmse ** 2, 4)
             
             log_experiment_results(
+                acc_wape_numerator=acc_wape_numerator, acc_abs_target_sum=acc_abs_target_sum,
                 model_name=args.model, 
                 dataset_client=dataset_client_name, 
                 feature_type=args.feature_type,
@@ -8554,7 +8355,7 @@ def run(ctx: Context):
                 acc_mae=round(acc_mae, 4), 
                 acc_mse=acc_mse, 
                 acc_rmse=round(acc_rmse, 4), 
-                acc_mape=round(acc_mape, 4),
+                acc_wape=round(acc_wape, 4),
                 
                 # 效率指标 (实际耗时、通信量、早停轮数、FLOPs)
                 eff_train_time=round(eff_train_time, 2),
@@ -8583,9 +8384,9 @@ def run(ctx: Context):
         if ctx.is_on_arbiter:
             train_stfam_task(ctx)
         else:
-            (best_epoch, acc_mae, acc_rmse, acc_mape, 
+            (best_epoch, acc_mae, acc_rmse, acc_wape, 
              eff_train_time, eff_val_time, eff_test_time, 
-             total_comm_bytes, actual_epochs, eff_flops) = train_stfam_task(ctx)
+             total_comm_bytes, actual_epochs, eff_flops, acc_wape_numerator, acc_abs_target_sum) = train_stfam_task(ctx)
 
             dataset_client_name = f"{args.dataset_name}_client{ctx.rank}"
             acc_mse = round(acc_rmse ** 2, 4)
@@ -8594,6 +8395,7 @@ def run(ctx: Context):
             eff_comm_size_mb = round(total_comm_bytes / (1024 * 1024), 4)
 
             log_experiment_results(
+                acc_wape_numerator=acc_wape_numerator, acc_abs_target_sum=acc_abs_target_sum,
                 model_name=args.model, 
                 dataset_client=dataset_client_name, 
                 feature_type=args.feature_type,
@@ -8602,7 +8404,7 @@ def run(ctx: Context):
                 acc_mae=round(acc_mae, 4), 
                 acc_mse=acc_mse, 
                 acc_rmse=round(acc_rmse, 4), 
-                acc_mape=round(acc_mape, 4),
+                acc_wape=round(acc_wape, 4),
                 
                 eff_train_time=round(eff_train_time, 2),
                 eff_val_time=round(eff_val_time / max(actual_epochs, 1), 4),
@@ -8656,9 +8458,9 @@ def run(ctx: Context):
         if ctx.is_on_arbiter:
             train_stagcn_ec_task(ctx, args, get_setting)
         else:
-            (best_epoch, acc_mae, acc_rmse, acc_mape, eff_train_time,
+            (best_epoch, acc_mae, acc_rmse, acc_wape, eff_train_time,
              eff_val_time, eff_test_time, initialization_comm_bytes, eff_flops,
-             actual_epochs) = train_stagcn_ec_task(ctx, args, get_setting)
+             actual_epochs, acc_wape_numerator, acc_abs_target_sum) = train_stagcn_ec_task(ctx, args, get_setting)
             
             dataset_client_name = f"{args.dataset_name}_client{ctx.rank}"
             acc_mse = round(acc_rmse ** 2, 4) 
@@ -8667,6 +8469,7 @@ def run(ctx: Context):
             eff_comm_size_mb = round(initialization_comm_bytes / (1024 * 1024), 4)
             
             log_experiment_results(
+                acc_wape_numerator=acc_wape_numerator, acc_abs_target_sum=acc_abs_target_sum,
                 model_name="STAGCN-EC", 
                 dataset_client=dataset_client_name, 
                 feature_type=args.feature_type,
@@ -8676,7 +8479,7 @@ def run(ctx: Context):
                 acc_mae=acc_mae, 
                 acc_mse=acc_mse, 
                 acc_rmse=acc_rmse, 
-                acc_mape=acc_mape,
+                acc_wape=acc_wape,
                 
                 # 2. 效率指标
                 eff_train_time=eff_train_time, 
@@ -8699,11 +8502,11 @@ def run(ctx: Context):
             train_fcfedgcn_task(ctx, args, get_setting)
         else:
             # 1. 接收返回值（包含真实的 actual_epochs、eff_flops 和样本级误差和）
-            (best_epoch, acc_mae, acc_rmse, acc_mape, 
+            (best_epoch, acc_mae, acc_rmse, acc_wape, 
              eff_train_time, eff_val_time, eff_test_time, 
              comm_params, actual_epochs, eff_flops,
              acc_elements, acc_abs_error_sum, acc_sq_error_sum,
-             acc_mape_error_sum, acc_mape_elements) = train_fcfedgcn_task(ctx, args, get_setting)
+             acc_wape_numerator, acc_abs_target_sum) = train_fcfedgcn_task(ctx, args, get_setting)
             
             dataset_client_name = f"{args.dataset_name}_client{ctx.rank}"
             
@@ -8725,7 +8528,7 @@ def run(ctx: Context):
                 acc_mae=round(acc_mae, 4), 
                 acc_mse=acc_mse, 
                 acc_rmse=round(acc_rmse, 4), 
-                acc_mape=round(acc_mape, 4),
+                acc_wape=round(acc_wape, 4),
                 
                 # 效率指标 (实际耗时、通信量、早停轮数、FLOPs)
                 eff_train_time=round(eff_train_time, 2),
@@ -8737,8 +8540,8 @@ def run(ctx: Context):
                 acc_elements=acc_elements,
                 acc_abs_error_sum=acc_abs_error_sum,
                 acc_sq_error_sum=acc_sq_error_sum,
-                acc_mape_error_sum=acc_mape_error_sum,
-                acc_mape_elements=acc_mape_elements,
+                acc_wape_numerator=acc_wape_numerator,
+                acc_abs_target_sum=acc_abs_target_sum,
                 
                 dp_noise=getattr(args, 'dp_noise', 0.0)     
             )
@@ -8759,11 +8562,11 @@ def run(ctx: Context):
             train_fedavg_dp_task(ctx, args, get_setting)
         else:
             (
-                best_epoch, acc_mae, acc_rmse, acc_mape,
+                best_epoch, acc_mae, acc_rmse, acc_wape,
                 eff_train_time, eff_val_time, eff_test_time,
                 comm_params, actual_epochs, eff_flops,
                 acc_elements, acc_abs_error_sum, acc_sq_error_sum,
-                acc_mape_error_sum, acc_mape_elements,
+                acc_wape_numerator, acc_abs_target_sum,
             ) = train_fedavg_dp_task(ctx, args, get_setting)
             acc_mse = round(acc_rmse ** 2, 4)
             eff_comm_size_mb = round(
@@ -8780,7 +8583,7 @@ def run(ctx: Context):
                 acc_mae=round(acc_mae, 4),
                 acc_mse=acc_mse,
                 acc_rmse=round(acc_rmse, 4),
-                acc_mape=round(acc_mape, 4),
+                acc_wape=round(acc_wape, 4),
                 eff_train_time=round(eff_train_time, 2),
                 eff_val_time=round(eff_val_time, 4),
                 eff_test_time=round(eff_test_time, 4),
@@ -8790,8 +8593,8 @@ def run(ctx: Context):
                 acc_elements=acc_elements,
                 acc_abs_error_sum=round(acc_abs_error_sum, 4),
                 acc_sq_error_sum=round(acc_sq_error_sum, 4),
-                acc_mape_error_sum=round(acc_mape_error_sum, 4),
-                acc_mape_elements=acc_mape_elements,
+                acc_wape_numerator=acc_wape_numerator,
+                acc_abs_target_sum=acc_abs_target_sum,
             )
             print(f"[{args.model}-{args.protection.upper()}] client {ctx.rank} result saved.", flush=True)
         return
@@ -8803,9 +8606,9 @@ def run(ctx: Context):
         if ctx.is_on_arbiter:
             train_fedtps_task(ctx, args, get_setting)
         else:
-            (best_epoch, acc_mae, acc_rmse, acc_mape, 
+            (best_epoch, acc_mae, acc_rmse, acc_wape, 
              eff_train_time, eff_val_time, eff_test_time, 
-             comm_params, actual_epochs, eff_flops) = train_fedtps_task(ctx, args, get_setting)
+             comm_params, actual_epochs, eff_flops, acc_wape_numerator, acc_abs_target_sum) = train_fedtps_task(ctx, args, get_setting)
             
             dataset_client_name = f"{args.dataset_name}_client{ctx.rank}"
             
@@ -8814,6 +8617,7 @@ def run(ctx: Context):
             acc_mse = round(acc_rmse ** 2, 4)
             
             log_experiment_results(
+                acc_wape_numerator=acc_wape_numerator, acc_abs_target_sum=acc_abs_target_sum,
                 model_name=args.model, 
                 dataset_client=dataset_client_name, 
                 feature_type=args.feature_type,
@@ -8822,7 +8626,7 @@ def run(ctx: Context):
                 acc_mae=round(acc_mae, 4), 
                 acc_mse=acc_mse, 
                 acc_rmse=round(acc_rmse, 4), 
-                acc_mape=round(acc_mape, 4),
+                acc_wape=round(acc_wape, 4),
                 
                 eff_train_time=round(eff_train_time, 2),
                 eff_val_time=round(eff_val_time, 4),
@@ -8850,7 +8654,7 @@ def run(ctx: Context):
                 best_epoch,
                 acc_mae,
                 acc_rmse,
-                acc_mape,
+                acc_wape,
                 eff_train_time,
                 eff_val_time,        # <--- 稳稳接住新增的验证耗时
                 eff_test_time,
@@ -8859,8 +8663,7 @@ def run(ctx: Context):
                 actual_stage2_epochs,
                 eff_flops,
                 run_finetune,
-                target_rank,
-            ) = train_pfedctp(ctx, args, get_setting)
+                target_rank, acc_wape_numerator, acc_abs_target_sum) = train_pfedctp(ctx, args, get_setting)
 
             if run_finetune:
                 dataset_client_name = f"{args.dataset_name}_client{ctx.rank}"
@@ -8870,6 +8673,8 @@ def run(ctx: Context):
                 acc_mse = round(acc_rmse ** 2, 4) if math.isfinite(acc_rmse) else 0.0
 
                 log_experiment_results(
+                    acc_wape_numerator=acc_wape_numerator, acc_abs_target_sum=acc_abs_target_sum,
+                    expected_client_ids=(range(args.num_clients) if args.finetune_all else (target_rank,)),
                     model_name=args.model,
                     dataset_client=dataset_client_name,
                     feature_type=args.feature_type,
@@ -8879,7 +8684,7 @@ def run(ctx: Context):
                     acc_mae=round(acc_mae, 4),
                     acc_mse=acc_mse,
                     acc_rmse=round(acc_rmse, 4),
-                    acc_mape=round(acc_mape, 4),
+                    acc_wape=round(acc_wape, 4),
 
                     # 效率 (时间不再是 0.0 了)
                     eff_train_time=round(eff_train_time, 2),
@@ -8914,7 +8719,7 @@ def run(ctx: Context):
             train_twomgtcn_task(ctx, args, get_setting)
         else:
             # 1. 接收 9 个返回值（拿到真实的 actual_epochs）
-            best_epoch, acc_mae, acc_rmse, acc_mape, eff_train_time, eff_val_time, eff_test_time, comm_params, actual_epochs = train_twomgtcn_task(ctx, args, get_setting)
+            best_epoch, acc_mae, acc_rmse, acc_wape, eff_train_time, eff_val_time, eff_test_time, comm_params, actual_epochs, acc_wape_numerator, acc_abs_target_sum = train_twomgtcn_task(ctx, args, get_setting)
             
             dataset_client_name = f"{args.dataset_name}_client{ctx.rank}"
             
@@ -8937,6 +8742,7 @@ def run(ctx: Context):
             
             # 4. 【严谨落盘】：严格对齐 14 个字段，准确率指标均来自最终的 test_loader
             log_experiment_results(
+                acc_wape_numerator=acc_wape_numerator, acc_abs_target_sum=acc_abs_target_sum,
                 model_name=args.model, 
                 dataset_client=dataset_client_name, 
                 feature_type=args.feature_type,
@@ -8944,7 +8750,7 @@ def run(ctx: Context):
                 acc_mae=round(acc_mae, 4), 
                 acc_mse=round(acc_rmse**2, 4), 
                 acc_rmse=round(acc_rmse, 4), 
-                acc_mape=round(acc_mape, 4),
+                acc_wape=round(acc_wape, 4),
                 eff_train_time=round(eff_train_time, 2), 
                 eff_val_time=round(eff_val_time, 4), 
                 eff_test_time=round(eff_test_time, 4), 
@@ -8977,7 +8783,7 @@ def run(ctx: Context):
             train_fed4tp_task(ctx, args, setting=None)
         else:
             setting = get_setting(ctx)
-            best_epoch, acc_mae, acc_rmse, acc_mape, eff_train_time, eff_val_time, eff_test_time, comm_params, actual_epochs, eff_flops = train_fed4tp_task(ctx, args, setting)
+            best_epoch, acc_mae, acc_rmse, acc_wape, eff_train_time, eff_val_time, eff_test_time, comm_params, actual_epochs, eff_flops, acc_wape_numerator, acc_abs_target_sum = train_fed4tp_task(ctx, args, setting)
             
             dataset_client_name = f"{args.dataset_name}_client{ctx.rank}"
             
@@ -8985,6 +8791,7 @@ def run(ctx: Context):
             eff_comm_size_mb = round((comm_params * 4 * 2 * actual_epochs) / (1024 * 1024), 4)
             
             log_experiment_results(
+                acc_wape_numerator=acc_wape_numerator, acc_abs_target_sum=acc_abs_target_sum,
                 model_name="Fed4TP_" + args.model, 
                 dataset_client=dataset_client_name, 
                 feature_type=args.feature_type,
@@ -8992,7 +8799,7 @@ def run(ctx: Context):
                 acc_mae=acc_mae, 
                 acc_mse=acc_mse, 
                 acc_rmse=acc_rmse, 
-                acc_mape=acc_mape,
+                acc_wape=acc_wape,
                 eff_train_time=eff_train_time,
                 eff_val_time=eff_val_time,
                 eff_test_time=eff_test_time,
@@ -9022,8 +8829,8 @@ def run(ctx: Context):
             train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None)
         else:
             setting = get_setting(ctx)
-            (best_epoch, acc_mae, acc_rmse, acc_mape,
-             acc_elements, acc_abs_error_sum, acc_sq_error_sum, acc_mape_error_sum, acc_mape_elements,
+            (best_epoch, acc_mae, acc_rmse, acc_wape,
+             acc_elements, acc_abs_error_sum, acc_sq_error_sum, acc_wape_numerator, acc_abs_target_sum,
              eff_train_time, eff_val_time, eff_test_time,
              eff_comm_size_mb, actual_epochs, eff_flops) = train_fedmssa_task(
                 ctx, args, setting=setting, get_setting_fn=get_setting
@@ -9040,7 +8847,7 @@ def run(ctx: Context):
                 acc_mae=round(acc_mae, 4),
                 acc_mse=acc_mse,
                 acc_rmse=round(acc_rmse, 4),
-                acc_mape=round(acc_mape, 4),
+                acc_wape=round(acc_wape, 4),
                 eff_train_time=round(eff_train_time, 2),
                 eff_val_time=round(eff_val_time, 4),
                 eff_test_time=round(eff_test_time, 4),
@@ -9050,8 +8857,8 @@ def run(ctx: Context):
                 acc_elements=acc_elements,
                 acc_abs_error_sum=round(acc_abs_error_sum, 4),
                 acc_sq_error_sum=round(acc_sq_error_sum, 4),
-                acc_mape_error_sum=round(acc_mape_error_sum, 4),
-                acc_mape_elements=acc_mape_elements,
+                acc_wape_numerator=acc_wape_numerator,
+                acc_abs_target_sum=acc_abs_target_sum,
                 dp_noise=getattr(args, 'dp_noise', 0.0)
             )
             print(f"Client {ctx.rank} FedmSSA test metrics saved.", flush=True)
@@ -9071,9 +8878,8 @@ def run(ctx: Context):
         else:
             setting = get_setting(ctx)
             
-            # 【要求 3 满足】这里接住的 acc_mae, acc_rmse, acc_mape 百分之百是 Test 上的物理结果
-            (best_epoch, acc_mae, acc_rmse, acc_mape,
-             acc_elements, acc_abs_error_sum, acc_sq_error_sum, acc_mape_error_sum, acc_mape_elements,
+            (best_epoch, acc_mae, acc_rmse, acc_wape,
+             acc_elements, acc_abs_error_sum, acc_sq_error_sum, acc_wape_numerator, acc_abs_target_sum,
              eff_train_time, eff_val_time, eff_test_time,
              eff_comm_size_mb, actual_epochs, eff_flops) = train_fedtse_task(ctx, args, setting)
             
@@ -9090,7 +8896,7 @@ def run(ctx: Context):
                 acc_mae=round(acc_mae, 4), 
                 acc_mse=acc_mse, 
                 acc_rmse=round(acc_rmse, 4), 
-                acc_mape=round(acc_mape, 4),
+                acc_wape=round(acc_wape, 4),
                 
                 # 【要求 1 满足】写入的是基于 early stopping 截断的真实轮数和通信量
                 eff_train_time=round(eff_train_time, 2),
@@ -9102,8 +8908,8 @@ def run(ctx: Context):
                 acc_elements=acc_elements,
                 acc_abs_error_sum=round(acc_abs_error_sum, 4),
                 acc_sq_error_sum=round(acc_sq_error_sum, 4),
-                acc_mape_error_sum=round(acc_mape_error_sum, 4),
-                acc_mape_elements=acc_mape_elements,
+                acc_wape_numerator=acc_wape_numerator,
+                acc_abs_target_sum=acc_abs_target_sum,
                 
                 dp_noise=getattr(args, 'dp_noise', 0.0)     
             )
@@ -9121,8 +8927,8 @@ def run(ctx: Context):
             train_tdlr_sedlr_task(ctx, args, setting=None)
         else:
             setting = get_setting(ctx)
-            (best_epoch, acc_mae, acc_rmse, acc_mape,
-             acc_elements, acc_abs_error_sum, acc_sq_error_sum, acc_mape_error_sum, acc_mape_elements,
+            (best_epoch, acc_mae, acc_rmse, acc_wape,
+             acc_elements, acc_abs_error_sum, acc_sq_error_sum, acc_wape_numerator, acc_abs_target_sum,
              eff_train_time, eff_val_time, eff_test_time,
              eff_comm_size_mb, actual_rounds, eff_flops) = train_tdlr_sedlr_task(
                 ctx, args, setting=setting
@@ -9139,7 +8945,7 @@ def run(ctx: Context):
                 acc_mae=round(acc_mae, 4),
                 acc_mse=acc_mse,
                 acc_rmse=round(acc_rmse, 4),
-                acc_mape=round(acc_mape, 4),
+                acc_wape=round(acc_wape, 4),
                 eff_train_time=round(eff_train_time, 2),
                 eff_val_time=round(eff_val_time, 4),
                 eff_test_time=round(eff_test_time, 4),
@@ -9149,8 +8955,8 @@ def run(ctx: Context):
                 acc_elements=acc_elements,
                 acc_abs_error_sum=round(acc_abs_error_sum, 4),
                 acc_sq_error_sum=round(acc_sq_error_sum, 4),
-                acc_mape_error_sum=round(acc_mape_error_sum, 4),
-                acc_mape_elements=acc_mape_elements,
+                acc_wape_numerator=acc_wape_numerator,
+                acc_abs_target_sum=acc_abs_target_sum,
                 dp_noise=getattr(args, 'dp_noise', 0.0)
             )
             print(f"Client {ctx.rank} {args.model} test metrics saved.", flush=True)
@@ -9171,7 +8977,7 @@ if __name__ == "__main__":
     # Set the ID before spawning so every FATE worker inherits it.
     _benchmark_run_id()
     if args.benchmark_fixed_lr:
-        args.lr = 0.01
+        args.lr = args.benchmark_lr_value if args.benchmark_lr_value is not None else 0.01
         args.stfam_lstm_lr = 0.01
         args.stfam_cnn_lr = 0.01
         args.fedmssa_impute_lr = 0.01

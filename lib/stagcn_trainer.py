@@ -8,7 +8,9 @@ import torch
 from torch.utils.data import DataLoader
 
 import data.dividing as dividing
+from lib.gradient_clipping import enable_p90_gradient_clipping
 from lib.load_dataset import load_dataset
+from lib.utils import raw_absolute_error_sum
 from lib.utils import evaluate_client_model, synchronize_cuda_for_timing
 from privacy.protection import l2_norm
 from privacy.runtime_protection import (
@@ -267,6 +269,7 @@ def train_stagcn_ec_task(ctx, args, get_setting_func):
             temp_model.load_state_dict(filtered_weights, strict=False)
 
             temp_optimizer = torch.optim.Adam(temp_model.parameters(), lr=args.lr)
+            enable_p90_gradient_clipping(temp_optimizer, f"STGCN rank={ctx.rank} initialization")
             temp_model.train()
             loss_sum = 0.0
             steps = 0
@@ -374,6 +377,7 @@ def train_stagcn_ec_task(ctx, args, get_setting_func):
             val_start = time.time()
             model.eval()
             val_abs = 0.0
+            val_abs_raw = 0.0
             val_elements = 0
             with torch.no_grad():
                 for x_val, y_val in val_loader:
@@ -382,14 +386,16 @@ def train_stagcn_ec_task(ctx, args, get_setting_func):
                     if pred_val.shape != y_val.shape:
                         pred_val = pred_val.reshape_as(y_val)
                     val_abs += torch.abs(pred_val - y_val).sum().item()
+                    val_abs_raw += raw_absolute_error_sum(pred_val, y_val, scaler)
                     val_elements += y_val.numel()
             final_mae = float(val_abs / max(val_elements, 1))
+            val_mae_raw = val_abs_raw / max(val_elements, 1)
             total_val_time += time.time() - val_start
 
 
             # Edge clients synchronize validation each round. Model payloads
             # are exchanged only in the initialization phase above.
-            is_best, should_stop = stopper.check_and_sync(final_mae)
+            is_best, should_stop = stopper.check_and_sync(val_mae_raw)
             if is_best:
                 best_mae = final_mae
                 best_epoch = epoch
@@ -407,12 +413,13 @@ def train_stagcn_ec_task(ctx, args, get_setting_func):
     print(f"[STAGCN Client {ctx.rank}] evaluating test set", flush=True)
     synchronize_cuda_for_timing(args.device)
     test_start = time.perf_counter()
-    _, final_test_mae, final_test_rmse, final_test_mape = evaluate_client_model(
+    _, final_test_mae, final_test_rmse, final_test_wape, wape_numerator, abs_target_sum = evaluate_client_model(
         model,
         test_loader,
         loss_func,
         scaler,
         args.device,
+        return_wape_stats=True,
     )
     synchronize_cuda_for_timing(args.device)
     eff_test_time = time.perf_counter() - test_start
@@ -454,11 +461,10 @@ def train_stagcn_ec_task(ctx, args, get_setting_func):
         best_epoch,
         round(final_test_mae, 4),
         round(final_test_rmse, 4),
-        round(final_test_mape, 4),
+        round(final_test_wape, 4),
         round(total_eff_train_time, 2),
         round(avg_val_time, 4),
         round(eff_test_time, 4),
         initialization_comm_bytes,
         eff_flops,
-        epochs_run,
-    )
+        epochs_run, wape_numerator, abs_target_sum)

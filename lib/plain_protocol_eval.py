@@ -13,6 +13,7 @@ import time
 
 import numpy as np
 import torch
+from lib.wape import sum_abs, wape_percent
 
 
 def _as_numpy(value):
@@ -32,12 +33,11 @@ def _plain_compute_metrics(prediction_output, scaler):
         y_true_real = y_true_norm * scaler.std + scaler.mean
         y_pred_real = y_pred_norm * scaler.std + scaler.mean
     diff = y_pred_real - y_true_real
-    mask = y_true_real > 0.5
     return {
         "mae": float(np.mean(np.abs(diff))),
         "mse": float(np.mean(np.square(diff))),
         "rmse": float(np.sqrt(np.mean(np.square(diff)))),
-        "mape": float(np.mean(np.abs(diff[mask]) / y_true_real[mask]) * 100.0) if np.any(mask) else 0.0,
+        "wape": wape_percent(sum_abs(diff), sum_abs(y_true_real)),
     }
 
 
@@ -91,12 +91,11 @@ def evaluate_with_plain_client(
     y_true_real = _as_numpy(scaler.inverse_transform(_as_numpy(prediction_output.label_ids)))
     y_pred_real = _as_numpy(scaler.inverse_transform(_as_numpy(prediction_output.predictions)))
     diff = y_pred_real - y_true_real
-    mask = y_true_real > 0.5
     elements = int(y_true_real.size)
-    mape_elements = int(mask.sum())
+    abs_target_sum = sum_abs(y_true_real)
     abs_sum = float(np.abs(diff).sum())
     sq_sum = float(np.square(diff).sum())
-    mape_sum = float((np.abs(diff[mask]) / y_true_real[mask]).sum() * 100.0) if mape_elements else 0.0
+    wape_sum = sum_abs(diff) * 100.0
     print(
         f"[PlainPathTestTiming] model={model_label} rank={ctx.rank} "
         f"test_samples={len(test_set)} "
@@ -107,10 +106,10 @@ def evaluate_with_plain_client(
     return {
         "mae": abs_sum / max(elements, 1),
         "rmse": math.sqrt(sq_sum / max(elements, 1)),
-        "mape": mape_sum / max(mape_elements, 1) if mape_elements else 0.0,
+        "wape": wape_sum / abs_target_sum if abs_target_sum else float("nan"),
         "elements": elements,
         "abs_sum": abs_sum,
         "sq_sum": sq_sum,
-        "mape_sum": mape_sum,
-        "mape_elements": mape_elements,
+        "wape_sum": wape_sum,
+        "abs_target_sum": abs_target_sum,
     }, elapsed

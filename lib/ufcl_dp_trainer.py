@@ -12,6 +12,7 @@ from torch.utils.data import default_collate
 from lib.ufcl_trainer import UFCLTrainer
 from lib.ufcl_client import UFCLFedAVGClient
 from lib.plain_protocol_eval import evaluate_with_plain_client
+from lib.utils import raw_absolute_error_sum
 from lib.utils import (
     EarlyStopSignal, ExplicitEarlyStopper, align_prediction_and_target,
     unpack_spatiotemporal_batch, synchronize_cuda_for_timing,
@@ -258,18 +259,7 @@ def train_ufcl_dp_task(ctx, args, get_setting_func):
                         optimizer.zero_grad()
                         loss = ufcl_trainer.compute_loss(model, (x.to(args.device), y.to(args.device)))
                         loss.backward()
-                        # ``UFCLFedAVGClient`` delegates optimisation to
-                        # HuggingFace ``Trainer``.  Its default
-                        # ``max_grad_norm=1.0`` clips gradients before every
-                        # optimizer step.  The former explicit DP loop called
-                        # ``optimizer.step`` directly and omitted that clip,
-                        # so it followed a different optimization trajectory
-                        # even at sigma=0 (its first-round model deltas grew to
-                        # L2 13--16).  Reproduce the native Trainer behaviour
-                        # before forming the client update.
-                        max_grad_norm = float(getattr(train_args, "max_grad_norm", 0.0) or 0.0)
-                        if max_grad_norm > 0:
-                            torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+                        # The shared optimizer hook clips before computing the DP upload.
                         optimizer.step()
                         scheduler.step()
                         loss_sum += float(loss.detach().cpu())
@@ -343,6 +333,7 @@ def train_ufcl_dp_task(ctx, args, get_setting_func):
                 model.eval()
                 val_started = time.perf_counter()
                 abs_sum = sq_sum = 0.0
+                val_abs_raw = 0.0
                 elements = 0
                 with torch.no_grad():
                     for batch in val_loader:
@@ -350,12 +341,14 @@ def train_ufcl_dp_task(ctx, args, get_setting_func):
                         prediction, target = _prediction(model, x.to(args.device), y.to(args.device))
                         diff = prediction - target
                         abs_sum += float(diff.abs().sum())
+                        val_abs_raw += raw_absolute_error_sum(prediction, target, scaler)
                         sq_sum += float(diff.square().sum())
                         elements += int(target.numel())
                 total_val += time.perf_counter() - val_started
                 val_mae = abs_sum / max(elements, 1)
+                val_mae_raw = val_abs_raw / max(elements, 1)
                 actual_rounds = epoch + 1
-                is_best, should_stop = stopper.check_and_sync(val_mae)
+                is_best, should_stop = stopper.check_and_sync(val_mae_raw)
                 if is_best:
                     best_val, best_epoch = val_mae, epoch
                     best_state = copy.deepcopy(model.state_dict())
@@ -428,9 +421,9 @@ def train_ufcl_dp_task(ctx, args, get_setting_func):
     )
     abs_sum = test_metrics["abs_sum"]
     sq_sum = test_metrics["sq_sum"]
-    mape_sum = test_metrics["mape_sum"]
+    wape_sum = test_metrics["wape_sum"]
     elements = test_metrics["elements"]
-    mape_elements = test_metrics["mape_elements"]
+    abs_target_sum = test_metrics["abs_target_sum"]
     flops = 0.0
     try:
         from thop import profile
@@ -440,7 +433,7 @@ def train_ufcl_dp_task(ctx, args, get_setting_func):
     except Exception:
         pass
     return (best_epoch, abs_sum/max(elements,1), math.sqrt(sq_sum/max(elements,1)),
-            mape_sum/max(mape_elements,1) if mape_elements else 0.0,
+            wape_sum/abs_target_sum if abs_target_sum else float("nan"),
             total_train, total_val/max(actual_rounds,1), test_time,
             (he_upload_bytes + he_download_bytes) if is_he else sum(p.numel() for p in model.parameters() if p.requires_grad), actual_rounds,
-            flops, elements, abs_sum, sq_sum, mape_sum, mape_elements)
+            flops, elements, abs_sum, sq_sum, wape_sum, abs_target_sum)

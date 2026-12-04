@@ -1,3 +1,4 @@
+from lib.lr_trials import record_validation
 import math
 import copy
 import torch
@@ -6,7 +7,9 @@ from torch.utils.data import DataLoader
 import os
 import time
 
-from lib.load_dataset import load_dataset
+from lib.gradient_clipping import enable_p90_gradient_clipping
+from lib.load_dataset import load_dataset, load_road_distances
+from lib.utils import raw_absolute_error_sum
 from lib.utils import ExplicitEarlyStopper, EarlyStopSignal
 from model.CNFGNN import CNFGNN
 from privacy.protection import l2_norm
@@ -14,6 +17,7 @@ from privacy.runtime_protection import (
     protected_arbiter_put, record_he_ttp_downlink, unprotect_he_ttp_payload,
 )
 from privacy.attack_trace import capture_revised_quantized_prediction
+from lib.wape import sum_abs
 
 # 获取项目根目录 (由于此文件在 lib/ 下，向上退一级即可)
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -90,8 +94,7 @@ def get_cnfgnn_setup(ctx, args):
 
     dist_file = os.path.join(file_dir, 'data', args.dataset_name, 'distance.csv')
     if os.path.exists(dist_file):
-        import pandas as pd
-        dist_df = pd.read_csv(dist_file)
+        dist_df = load_road_distances(dist_file, args.dataset_name)
         dist_dict = {(int(row['from']), int(row['to'])): float(row['cost']) for _, row in dist_df.iterrows()}
 
         weights = []
@@ -196,6 +199,7 @@ def train_cnfgnn_task(ctx, args):
 
     if not ctx.is_on_arbiter:
         optimizer = torch.optim.Adam(model.client_model.parameters(), lr=args.lr, weight_decay=args.wd)
+        enable_p90_gradient_clipping(optimizer, f"CNFGNN rank={ctx.rank} client")
         train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=False)
         val_loader = DataLoader(val_set, batch_size=args.batch_size, shuffle=False)
 
@@ -211,6 +215,7 @@ def train_cnfgnn_task(ctx, args):
         comm_history = []
     else:
         optimizer = torch.optim.Adam(model.server_model.parameters(), lr=args.lr, weight_decay=args.wd)
+        enable_p90_gradient_clipping(optimizer, "CNFGNN server")
 
         s_guest = ctx.guest.get("cnfgnn_init_steps")
         s_hosts = ctx.hosts.get("cnfgnn_init_steps")
@@ -479,7 +484,7 @@ def train_cnfgnn_task(ctx, args):
                             h_sp.to(args.device)
                         )
 
-                        val_err_sum += float(torch.abs(pred_val - y_val).sum().item())
+                        val_err_sum += raw_absolute_error_sum(pred_val, y_val, scaler)
                         val_count += int(y_val.numel())
                         epoch_comm_bytes += payload.numel() * 4 + h_sp.numel() * 4
 
@@ -553,7 +558,9 @@ def train_cnfgnn_task(ctx, args):
                 val_h = ctx.hosts.get(f"cnfgnn_val_report_{epoch}")
                 all_reports = [val_g] + ([val_h] if not isinstance(val_h, list) else val_h)
 
-                global_mae = sum(r["err_sum"] for r in all_reports) / max(sum(r["count"] for r in all_reports), 1)
+                global_mae = sum(r["err_sum"] / max(r["count"], 1)
+                                 for r in all_reports) / len(all_reports)
+                record_validation(epoch + 1, [r["err_sum"] / max(r["count"], 1) for r in all_reports])
 
                 is_best, should_stop = False, False
                 if global_mae < global_best_norm_mae - 1e-4:
@@ -604,8 +611,8 @@ def train_cnfgnn_task(ctx, args):
 
         model.client_model.eval()
         test_start_t = time.time()
-        test_mae, test_rmse, test_mape = 0.0, 0.0, 0.0
-        total_test_elements, valid_mape_count = 0, 0
+        test_mae, test_rmse, test_wape = 0.0, 0.0, 0.0
+        total_test_elements, valid_abs_target_sum = 0, 0
 
         with torch.no_grad():
             for step, (x, y) in enumerate(test_loader):
@@ -634,14 +641,12 @@ def train_cnfgnn_task(ctx, args):
                 test_rmse += np.sum((y_real - pred_real) ** 2)
                 total_test_elements += y_real.size
 
-                mask = y_real > 0.5
-                if np.sum(mask) > 0:
-                    test_mape += np.sum(np.abs(y_real[mask] - pred_real[mask]) / y_real[mask])
-                    valid_mape_count += np.sum(mask)
+                test_wape += sum_abs(y_real - pred_real)
+                valid_abs_target_sum += sum_abs(y_real)
 
         acc_mae = test_mae / total_test_elements
         acc_rmse = math.sqrt(test_rmse / total_test_elements)
-        acc_mape = (test_mape / valid_mape_count) * 100 if valid_mape_count > 0 else 0.0
+        acc_wape = (test_wape / valid_abs_target_sum) * 100 if valid_abs_target_sum > 0 else float("nan")
 
         eff_test_time = time.time() - test_start_t
         eff_comm_size_mb = round(sum(comm_history[:actual_epochs]) / (1024 * 1024), 4)
@@ -678,14 +683,13 @@ def train_cnfgnn_task(ctx, args):
             best_epoch,
             acc_mae,
             acc_rmse,
-            acc_mape,
+            acc_wape,
             total_train_time,
             total_val_time / max(actual_epochs, 1),
             eff_test_time,
             eff_comm_size_mb,
             actual_epochs,
-            eff_flops
-        )
+            eff_flops, test_wape * 100.0, valid_abs_target_sum)
     else:
         if best_server_wts is not None:
             model.server_model.load_state_dict(best_server_wts)

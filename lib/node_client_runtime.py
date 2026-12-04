@@ -1,4 +1,5 @@
 """Run lockstep client trainers as coroutines inside four FATE participants."""
+from lib.lr_trials import record_validation
 
 from collections import defaultdict
 import pickle
@@ -137,6 +138,7 @@ class NodeEarlyStopper:
             return self.ctx.arbiter.get(decision)
         losses = [self.ctx.guest.get(tag), *self.ctx.hosts.get(tag)]
         mean_loss = sum(losses) / len(losses)
+        record_validation(epoch + 1, losses)
         is_best = mean_loss < self.best - self.min_delta
         if is_best:
             self.best, self.stale = mean_loss, 0

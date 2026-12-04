@@ -4,6 +4,7 @@ import numpy as np
 import math
 import copy
 from torch.utils.data import DataLoader
+from lib.utils import raw_absolute_error_sum
 from lib.utils import ExplicitEarlyStopper, EarlyStopSignal
 from privacy.protection import l2_norm
 from privacy.runtime_protection import protected_arbiter_put
@@ -15,6 +16,7 @@ from privacy.attack_trace import (
     capture_he_sa_kminus3_hidden_term,
     capture_he_sa_server_aggregate_hidden_term,
 )
+from lib.wape import sum_abs
 
 
 def _is_dp_zero_equivalence(args):
@@ -324,6 +326,7 @@ def train_fcfedgcn_task(ctx, args, get_setting_func):
                 model.eval()
                 val_start = time.time()
                 val_mae, val_rmse = 0.0, 0.0
+                val_abs_raw = 0.0
                 val_elements = 0
                 
                 with torch.no_grad():
@@ -339,10 +342,12 @@ def train_fcfedgcn_task(ctx, args, get_setting_func):
                         y_cpu = y_val.cpu().numpy()
                         pred_cpu = pred_val.cpu().numpy()
                         val_mae += np.sum(np.abs(y_cpu - pred_cpu))
+                        val_abs_raw += raw_absolute_error_sum(pred_cpu, y_cpu, scaler)
                         val_rmse += np.sum((y_cpu - pred_cpu)**2)
                         val_elements += y_cpu.size
                         
                 norm_val_mae = val_mae / val_elements
+                val_mae_raw = val_abs_raw / max(val_elements, 1)
                 norm_val_rmse = math.sqrt(val_rmse / val_elements)
                 total_val_time += (time.time() - val_start)
                 
@@ -355,7 +360,7 @@ def train_fcfedgcn_task(ctx, args, get_setting_func):
                 # 早停判定 (异常拦截跳出)
                 # Complete this round before stopping.  Exiting before the
                 # upload leaves the Arbiter blocked on weights_{epoch}.
-                is_best, should_stop = stopper.check_and_sync(norm_val_mae)
+                is_best, should_stop = stopper.check_and_sync(val_mae_raw)
                 if is_best:
                     best_norm_mae = norm_val_mae
                     best_epoch = epoch
@@ -439,9 +444,9 @@ def train_fcfedgcn_task(ctx, args, get_setting_func):
             
         model.eval()
         test_start = time.time()
-        test_mae, test_rmse, test_mape = 0.0, 0.0, 0.0
-        test_elements, valid_mape_count = 0, 0
-        test_mape_error_sum = 0.0
+        test_mae, test_rmse, test_wape = 0.0, 0.0, 0.0
+        test_elements, valid_abs_target_sum = 0, 0
+        test_wape_numerator = 0.0
         
         with torch.no_grad():
             for x_test, y_test in test_loader:
@@ -464,19 +469,16 @@ def train_fcfedgcn_task(ctx, args, get_setting_func):
                 test_rmse += sq_error_sum
                 test_elements += y_real.size
                 
-                # 过滤极小值，计算真实 MAPE
-                mask = y_real > 0.5
-                if np.sum(mask) > 0:
-                    mape_error_sum = np.sum(np.abs(diff[mask]) / y_real[mask])
-                    test_mape += mape_error_sum
-                    test_mape_error_sum += mape_error_sum * 100.0
-                    valid_mape_count += np.sum(mask)
+                # 过滤极小值，计算真实 WAPE
+                test_wape += sum_abs(diff)
+                valid_abs_target_sum += sum_abs(y_real)
+                test_wape_numerator += sum_abs(diff) * 100.0
 
         # 结算真实物理指标
         # 结算真实物理指标 (增加防御性编程)
         acc_mae = (test_mae / test_elements) if test_elements > 0 else 0.0
         acc_rmse = math.sqrt(test_rmse / test_elements) if test_elements > 0 else 0.0
-        acc_mape = (test_mape / valid_mape_count) * 100.0 if valid_mape_count > 0 else 0.0
+        acc_wape = (test_wape / valid_abs_target_sum) * 100.0 if valid_abs_target_sum > 0 else float("nan")
         
         eff_test_time = time.time() - test_start
         eff_train_time = total_train_time
@@ -500,9 +502,9 @@ def train_fcfedgcn_task(ctx, args, get_setting_func):
 
         # 返回指标给 fate_main.py 写入 CSV；末尾几项用于样本级加权汇总。
         return (
-            best_epoch, acc_mae, acc_rmse, acc_mape,
+            best_epoch, acc_mae, acc_rmse, acc_wape,
             eff_train_time, eff_val_time, eff_test_time,
             comm_params, actual_epochs, eff_flops,
             test_elements, test_mae, test_rmse,
-            test_mape_error_sum, valid_mape_count,
+            test_wape_numerator, valid_abs_target_sum,
         )

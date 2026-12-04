@@ -1,3 +1,6 @@
+from lib.lr_trials import record_validation
+from lib.gradient_clipping import enable_p90_gradient_clipping
+from lib.wape import wape_percent
 """FedMetro's gated graph recurrence adapted to PeMS client partitions.
 
 Only shared graph-convolution pools, polynomial coefficients, and prediction
@@ -75,8 +78,8 @@ def train_fedmetro_paper(ctx, args, get_setting, log_experiment_results):
 
     def evaluate(part, epoch=None):
         model.eval()
-        absolute = squared = mape_numerator = 0.0
-        elements = mape_elements = 0
+        absolute = squared = wape_numerator = 0.0
+        elements = abs_target_sum = 0
         with torch.no_grad():
             for step, (x, y) in enumerate(loaders[part]):
                 if step >= steps[part]:
@@ -93,10 +96,9 @@ def train_fedmetro_paper(ctx, args, get_setting, log_experiment_results):
                 squared += difference.square().sum().item()
                 elements += difference.numel()
                 if part == 'test':
-                    valid = target > 0.5
-                    mape_numerator += (difference[valid].abs() / target[valid]).sum().item()
-                    mape_elements += valid.sum().item()
-        return absolute, squared, elements, mape_numerator, mape_elements
+                    wape_numerator += difference.abs().sum().item()
+                    abs_target_sum += target.abs().sum().item()
+        return absolute, squared, elements, wape_numerator, abs_target_sum
 
     for epoch in range(args.epochs):
         if not ctx.is_on_arbiter:
@@ -114,8 +116,6 @@ def train_fedmetro_paper(ctx, args, get_setting, log_experiment_results):
                 )
                 target = y.to(args.device).squeeze(-1)
                 (loss_fn(pred, target) + regularizer).backward()
-                if getattr(args, 'fedmetro_grad_clip', 0) > 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.fedmetro_grad_clip)
                 optimizer.step()
             total_train_time += time.time() - started
             shared_names = ('gate.', 'update.', 'poly_coefficients', 'prediction_head.')
@@ -129,8 +129,11 @@ def train_fedmetro_paper(ctx, args, get_setting, log_experiment_results):
             communication_bytes += sum(value.numel() * value.element_size() for value in global_state.values())
             model.load_state_dict(global_state, strict=False)
             # The author's FED trainer recreates Adam after each FedAvg round.
-            optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, eps=1e-8,
-                                         weight_decay=0, amsgrad=False)
+            new_optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, eps=1e-8,
+                                             weight_decay=0, amsgrad=False)
+            optimizer = enable_p90_gradient_clipping(
+                new_optimizer, f"FedMetro rank={ctx.rank} client", previous=optimizer
+            )
             started = time.time()
             val_stats = evaluate('val', epoch)
             total_val_time += time.time() - started
@@ -155,6 +158,7 @@ def train_fedmetro_paper(ctx, args, get_setting, log_experiment_results):
                 serve_batch(f'fedmetro_val_{epoch}_{step}', training=False)
             scores = [ctx.guest.get(f'fedmetro_val_{epoch}')] + as_list(ctx.hosts.get(f'fedmetro_val_{epoch}'))
             score = sum(scores) / len(scores)
+            record_validation(epoch + 1, scores)
             is_best = score < best_global - 1e-4
             if is_best:
                 best_global, stale = score, 0
@@ -173,7 +177,7 @@ def train_fedmetro_paper(ctx, args, get_setting, log_experiment_results):
     if best_state is not None:
         model.load_state_dict(best_state)
     started = time.time()
-    absolute, squared, elements, mape_sum, mape_elements = evaluate('test')
+    absolute, squared, elements, wape_sum, abs_target_sum = evaluate('test')
     elapsed = time.time() - started
     mae = absolute / max(elements, 1)
     mse = squared / max(elements, 1)
@@ -181,10 +185,10 @@ def train_fedmetro_paper(ctx, args, get_setting, log_experiment_results):
         model_name='FedMetro', dataset_client=f'{args.dataset_name}_client{ctx.rank}',
         feature_type=args.feature_type, best_epoch=best_epoch + 1,
         acc_mae=round(mae, 4), acc_mse=round(mse, 4), acc_rmse=round(math.sqrt(mse), 4),
-        acc_mape=round(100 * mape_sum / max(mape_elements, 1), 4),
+        acc_wape=round(wape_percent(wape_sum, abs_target_sum), 4),
         acc_elements=elements, acc_abs_error_sum=round(absolute, 4),
-        acc_sq_error_sum=round(squared, 4), acc_mape_error_sum=round(mape_sum * 100.0, 4),
-        acc_mape_elements=mape_elements, eff_train_time=round(total_train_time, 2),
+        acc_sq_error_sum=round(squared, 4), acc_wape_numerator=wape_sum * 100.0,
+        acc_abs_target_sum=abs_target_sum, eff_train_time=round(total_train_time, 2),
         eff_val_time=round(total_val_time / max(rounds, 1), 4),
         eff_test_time=round(elapsed, 4),
         eff_comm_size_mb=round(communication_bytes / (1024 * 1024), 4),

@@ -17,3 +17,13 @@ checkpoints/
 Thumbs.db
 .idea/
 .vscode/
+
+# Generated partitions and extracted datasets
+/partition/
+/data/PeMS03/
+/data/PeMS04/
+/data/PeMSD7/
+/data/PeMS08/
+/data/TaxiBJ/
+/data/TaxiNYC/
+/data/BikeNYC/

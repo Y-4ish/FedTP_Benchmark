@@ -6,12 +6,14 @@ import math
 from sklearn.cluster import KMeans
 from itertools import chain
 from scipy.sparse.linalg import svds  # 引入截断 SVD
+from lib.utils import raw_absolute_error_sum
 from lib.utils import ExplicitEarlyStopper, EarlyStopSignal, synchronize_cuda_for_timing
 from privacy.protection import l2_norm
 from privacy.runtime_protection import (
     protected_arbiter_put, record_he_ttp_downlink, unprotect_he_ttp_payload,
 )
 from privacy.attack_trace import capture_revised_quantized_prediction
+from lib.wape import sum_abs
 
 # ================= 通用安全通信工具 =================
 def robust_unpack(data):
@@ -359,6 +361,7 @@ def train_stfam(ctx, model, optimizer, train_loader, val_loader, test_loader, lo
                 model.eval()
                 val_start_time = time.time()
                 val_mae, val_rmse = 0.0, 0.0
+                val_abs_raw = 0.0
                 total_elements = 0
 
                 with torch.no_grad():
@@ -367,21 +370,26 @@ def train_stfam(ctx, model, optimizer, train_loader, val_loader, test_loader, lo
                         pred, _, _ = model(Tr_val, U_val, args.V_D, args.P_embed)
                         if pred.shape != y_val.shape: pred = pred.reshape_as(y_val)
 
+                        if getattr(args, "benchmark_lr_value", None) is not None:
+                            num_nodes = len(args.nodes_per[ctx.rank])
+                            y_val, pred = y_val[:, :num_nodes], pred[:, :num_nodes]
                         total_elements += y_val.numel()
                         y_cpu = y_val.cpu().numpy()
                         pred_cpu = pred.cpu().numpy()
 
                         val_mae += np.sum(np.abs(y_cpu - pred_cpu))
+                        val_abs_raw += raw_absolute_error_sum(pred_cpu, y_cpu, scaler)
                         val_rmse += np.sum((y_cpu - pred_cpu) ** 2)
 
                 total_val_time += (time.time() - val_start_time)
                 norm_mae = val_mae / total_elements
+                val_mae_raw = val_abs_raw / max(total_elements, 1)
                 norm_rmse = math.sqrt(val_rmse / total_elements)
 
                 print(f"   ---> [STFAM 验证结果(Norm)] Epoch {epoch} | MAE: {norm_mae:.4f} | RMSE: {norm_rmse:.4f}")
 
 
-                is_best, should_stop = stopper.check_and_sync(norm_mae)
+                is_best, should_stop = stopper.check_and_sync(val_mae_raw)
                 if is_best:
                     best_norm_mae, best_epoch = norm_mae, epoch
                     best_model_wts = copy.deepcopy(model.state_dict())
@@ -470,14 +478,14 @@ def train_stfam(ctx, model, optimizer, train_loader, val_loader, test_loader, lo
         model.eval()
         synchronize_cuda_for_timing(device)
         test_start_time = time.perf_counter()
-        test_mae, test_rmse, test_mape = 0.0, 0.0, 0.0
-        test_elements, valid_mape_count = 0, 0
+        test_mae, test_rmse, test_wape = 0.0, 0.0, 0.0
+        test_elements, valid_abs_target_sum = 0, 0
         test_batches = 0
         per_horizon_abs_error_sum = None
         per_horizon_sq_error_sum = None
-        per_horizon_mape_error_sum = None
+        per_horizon_wape_numerator = None
         per_horizon_elements = None
-        per_horizon_mape_elements = None
+        per_horizon_abs_target_sum = None
 
         with torch.no_grad():
             for Tr_test, U_test, y_test in test_loader:
@@ -487,6 +495,9 @@ def train_stfam(ctx, model, optimizer, train_loader, val_loader, test_loader, lo
                 pred, _, _ = model(Tr_test, U_test, args.V_D, args.P_embed)
                 if pred.shape != y_test.shape: pred = pred.reshape_as(y_test)
 
+                if getattr(args, "benchmark_lr_value", None) is not None:
+                    num_nodes = len(args.nodes_per[ctx.rank])
+                    y_test, pred = y_test[:, :num_nodes], pred[:, :num_nodes]
                 y_real = scaler.inverse_transform(y_test).cpu().numpy()
                 pred_real = scaler.inverse_transform(pred).cpu().numpy()
                 if y_real.ndim == 3:
@@ -504,9 +515,9 @@ def train_stfam(ctx, model, optimizer, train_loader, val_loader, test_loader, lo
                 if per_horizon_abs_error_sum is None:
                     per_horizon_abs_error_sum = np.zeros(horizon_steps, dtype=np.float64)
                     per_horizon_sq_error_sum = np.zeros(horizon_steps, dtype=np.float64)
-                    per_horizon_mape_error_sum = np.zeros(horizon_steps, dtype=np.float64)
+                    per_horizon_wape_numerator = np.zeros(horizon_steps, dtype=np.float64)
                     per_horizon_elements = np.zeros(horizon_steps, dtype=np.int64)
-                    per_horizon_mape_elements = np.zeros(horizon_steps, dtype=np.int64)
+                    per_horizon_abs_target_sum = np.zeros(horizon_steps, dtype=np.float64)
 
                 reduce_axes = (0, 1, 3)
                 per_horizon_abs_error_sum += abs_error.sum(axis=reduce_axes)
@@ -517,20 +528,14 @@ def train_stfam(ctx, model, optimizer, train_loader, val_loader, test_loader, lo
                     dtype=np.int64,
                 )
 
-                mask = y_real > 0.5
-                if np.sum(mask) > 0:
-                    test_mape += np.sum(abs_error[mask] / y_real[mask])
-                    valid_mape_count += np.sum(mask)
-                    per_horizon_mape_error_sum += np.where(
-                        mask,
-                        abs_error / np.maximum(y_real, 1e-12),
-                        0.0,
-                    ).sum(axis=reduce_axes)
-                    per_horizon_mape_elements += mask.sum(axis=reduce_axes)
+                test_wape += sum_abs(abs_error)
+                valid_abs_target_sum += sum_abs(y_real)
+                per_horizon_wape_numerator += abs_error.sum(axis=reduce_axes, dtype=np.float64)
+                per_horizon_abs_target_sum += np.abs(y_real).sum(axis=reduce_axes, dtype=np.float64)
 
         acc_mae = test_mae / test_elements
         acc_rmse = math.sqrt(test_rmse / test_elements)
-        acc_mape = (test_mape / valid_mape_count) * 100 if valid_mape_count > 0 else 0.0
+        acc_wape = (test_wape / valid_abs_target_sum) * 100 if valid_abs_target_sum > 0 else float("nan")
         synchronize_cuda_for_timing(device)
         eff_test_time = time.perf_counter() - test_start_time
         print(
@@ -544,13 +549,13 @@ def train_stfam(ctx, model, optimizer, train_loader, val_loader, test_loader, lo
             for h_idx in range(len(per_horizon_abs_error_sum)):
                 h_mae = per_horizon_abs_error_sum[h_idx] / max(per_horizon_elements[h_idx], 1)
                 h_rmse = math.sqrt(per_horizon_sq_error_sum[h_idx] / max(per_horizon_elements[h_idx], 1))
-                h_mape = (
-                    per_horizon_mape_error_sum[h_idx] / max(per_horizon_mape_elements[h_idx], 1) * 100.0
-                    if per_horizon_mape_elements[h_idx] > 0 else 0.0
+                h_wape = (
+                    per_horizon_wape_numerator[h_idx] / per_horizon_abs_target_sum[h_idx] * 100.0
+                    if per_horizon_abs_target_sum[h_idx] > 0 else float("nan")
                 )
                 print(
                     f"  Horizon {h_idx + 1:02d} | "
-                    f"MAE: {h_mae:.4f} | RMSE: {h_rmse:.4f} | MAPE: {h_mape:.4f}"
+                    f"MAE: {h_mae:.4f} | RMSE: {h_rmse:.4f} | WAPE: {h_wape:.4f}"
                 )
 
             early_end = min(3, len(per_horizon_abs_error_sum))
@@ -563,20 +568,20 @@ def train_stfam(ctx, model, optimizer, train_loader, val_loader, test_loader, lo
             late_rmse = math.sqrt(
                 per_horizon_sq_error_sum[late_start:].sum() / max(per_horizon_elements[late_start:].sum(), 1)
             )
-            early_mape = (
-                per_horizon_mape_error_sum[:early_end].sum() / max(per_horizon_mape_elements[:early_end].sum(), 1) * 100.0
-                if per_horizon_mape_elements[:early_end].sum() > 0 else 0.0
+            early_wape = (
+                per_horizon_wape_numerator[:early_end].sum() / per_horizon_abs_target_sum[:early_end].sum() * 100.0
+                if per_horizon_abs_target_sum[:early_end].sum() > 0 else float("nan")
             )
-            late_mape = (
-                per_horizon_mape_error_sum[late_start:].sum() / max(per_horizon_mape_elements[late_start:].sum(), 1) * 100.0
-                if per_horizon_mape_elements[late_start:].sum() > 0 else 0.0
+            late_wape = (
+                per_horizon_wape_numerator[late_start:].sum() / per_horizon_abs_target_sum[late_start:].sum() * 100.0
+                if per_horizon_abs_target_sum[late_start:].sum() > 0 else float("nan")
             )
             print(
                 f"Rank {ctx.rank}: [STFAM Horizon Summary] "
-                f"early(1-{early_end}) MAE/RMSE/MAPE = "
-                f"{early_mae:.4f}/{early_rmse:.4f}/{early_mape:.4f} | "
-                f"late({late_start + 1}-{len(per_horizon_abs_error_sum)}) MAE/RMSE/MAPE = "
-                f"{late_mae:.4f}/{late_rmse:.4f}/{late_mape:.4f}"
+                f"early(1-{early_end}) MAE/RMSE/WAPE = "
+                f"{early_mae:.4f}/{early_rmse:.4f}/{early_wape:.4f} | "
+                f"late({late_start + 1}-{len(per_horizon_abs_error_sum)}) MAE/RMSE/WAPE = "
+                f"{late_mae:.4f}/{late_rmse:.4f}/{late_wape:.4f}"
             )
 
         eff_flops = 0.0
@@ -600,6 +605,6 @@ def train_stfam(ctx, model, optimizer, train_loader, val_loader, test_loader, lo
 
         synchronize_cuda_for_timing(device)
         total_train_time = time.perf_counter() - run_started - total_val_time - eff_test_time
-        return best_epoch, acc_mae, acc_rmse, acc_mape, total_train_time, total_val_time, eff_test_time, protocol_comm_bytes, actual_epochs, eff_flops
+        return (best_epoch, acc_mae, acc_rmse, acc_wape, total_train_time, total_val_time, eff_test_time, protocol_comm_bytes, actual_epochs, eff_flops, test_wape * 100.0, valid_abs_target_sum)
     else:
-        return [None]*10
+        return [None] * 12

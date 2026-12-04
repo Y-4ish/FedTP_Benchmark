@@ -1,57 +1,71 @@
-"""Generate all fixed partitions before running FATE baselines.
+"""Generate deterministic client partitions for the Fed benchmark."""
 
-Run on the training server, where data/PeMS04/distance.csv and the normal
-Python dependencies are available:
-
-    python preprocess_partitions.py
-"""
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
 
-from lib.partitioning import build_partition, write_partition_artifacts
-
-
-EXPERIMENTS = {
-    "PeMS04": ("metis", "louvain", "geographic", "sensorid"),
-    "TaxiBJ": ("grid", "louvain", "geographic", "sensorid"),
-}
+from lib.partitioning import (
+    STRATEGIES,
+    SUPPORTED_CLIENT_COUNTS,
+    build_partition,
+    load_partition_artifact,
+    resolve_strategy,
+    validate_partition_configuration,
+    write_partition_artifacts,
+)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Precompute deterministic FATE client partitions.")
-    parser.add_argument("--dataset", choices=tuple(EXPERIMENTS), default="all")
-    parser.add_argument("--strategy", default="all", help="One strategy or 'all'.")
+    parser.add_argument("--dataset", choices=("all", *SUPPORTED_CLIENT_COUNTS), default="all")
+    parser.add_argument("--strategy", choices=("all", "auto", *sorted(STRATEGIES)), default="all")
+    parser.add_argument("--num-clients", type=int, help="Client count. Default: all supported counts.")
+    parser.add_argument("--overwrite", action="store_true", help="Regenerate existing artifacts.")
     options = parser.parse_args()
+
     root = Path(__file__).resolve().parent
-    for dataset_name, strategies in EXPERIMENTS.items():
-        if options.dataset != "all" and options.dataset != dataset_name:
-            continue
-        for strategy in strategies:
-            if options.strategy != "all" and options.strategy != strategy:
+    datasets = SUPPORTED_CLIENT_COUNTS if options.dataset == "all" else (options.dataset,)
+    requested_strategies = sorted(STRATEGIES) if options.strategy == "all" else (options.strategy,)
+    jobs = []
+    errors = []
+    for dataset in datasets:
+        counts = (
+            sorted(SUPPORTED_CLIENT_COUNTS[dataset])
+            if options.num_clients is None else (options.num_clients,)
+        )
+        for count in counts:
+            for requested in requested_strategies:
+                strategy = resolve_strategy(dataset, requested, count)
+                try:
+                    validate_partition_configuration(dataset, strategy, count)
+                except ValueError as exc:
+                    errors.append(str(exc))
+                    continue
+                jobs.append((dataset, strategy, count))
+    if not jobs:
+        parser.error(errors[0] if errors else "No matching partition configuration.")
+
+    for dataset, strategy, count in jobs:
+        prefix = root / "partition" / strategy / f"{dataset}_flow_{count}clients_seed42"
+        json_path = prefix.with_suffix(".json")
+        csv_path = prefix.with_name(f"{prefix.name}_nodes.csv")
+        if json_path.exists() and not options.overwrite:
+            _, metadata = load_partition_artifact(dataset, strategy, count, project_root=root)
+            if csv_path.exists():
+                print(f"[{dataset}/{strategy}/{count}] existing partition verified", flush=True)
                 continue
-            nodes_per, metadata = build_partition(
-                dataset_name=dataset_name,
-                strategy=strategy,
-                num_clients=4,
-                seed=42,
-                project_root=root,
-            )
-            json_path, csv_path = write_partition_artifacts(
-                metadata,
-                project_root=root,
-                train_ratio=0.7,
-                val_ratio=0.1,
-                test_ratio=0.2,
-                t_in=12,
-                t_out=3,
-            )
-            print(
-                f"[{dataset_name}/{strategy}] sizes={[len(group) for group in nodes_per]} "
-                f"json={json_path} csv={csv_path}",
-                flush=True,
-            )
+        else:
+            _, metadata = build_partition(dataset, strategy, count, project_root=root)
+
+        json_path, csv_path = write_partition_artifacts(
+            metadata, project_root=root, overwrite=options.overwrite
+        )
+        print(
+            f"[{dataset}/{strategy}/{count}] sizes={metadata['client_sizes']} "
+            f"json={json_path} csv={csv_path}",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

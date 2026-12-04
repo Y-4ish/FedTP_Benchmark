@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 import numpy as np
 from torch.utils.data import DataLoader
+from lib.utils import raw_absolute_error_sum
 from lib.utils import ExplicitEarlyStopper, EarlyStopSignal
 from privacy.protection import l2_norm
 from privacy.runtime_protection import (
@@ -14,6 +15,7 @@ from privacy.attack_trace import (
     capture_he_ttp_insider_upper_bound,
     capture_revised_quantized_prediction,
 )
+from lib.wape import sum_abs
 
 def train_fedtps_task(ctx, args, get_setting_fn):
     """
@@ -145,7 +147,6 @@ def train_fedtps_task(ctx, args, get_setting_fn):
                         + 0.01 * F.mse_loss(query, pos.detach())
                     )
                     loss.backward()
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5)
                     optimizer.step()
                     epoch_loss += loss.item()
 
@@ -198,6 +199,7 @@ def train_fedtps_task(ctx, args, get_setting_fn):
                 model.eval()
                 val_start_t = time.time()
                 val_mae, val_rmse = 0.0, 0.0
+                val_abs_raw = 0.0
                 val_elements = 0
 
                 with torch.no_grad():
@@ -219,10 +221,12 @@ def train_fedtps_task(ctx, args, get_setting_fn):
                         pred_cpu = pred.cpu().numpy()
 
                         val_mae += np.sum(np.abs(y_cpu - pred_cpu))
+                        val_abs_raw += raw_absolute_error_sum(pred_cpu, y_cpu, scaler)
                         val_rmse += np.sum((y_cpu - pred_cpu) ** 2)
                         val_elements += y.numel()
 
                 norm_val_mae = val_mae / val_elements
+                val_mae_raw = val_abs_raw / max(val_elements, 1)
                 norm_val_rmse = math.sqrt(val_rmse / val_elements)
                 total_val_time += (time.time() - val_start_t)
                 actual_epochs = epoch + 1 # 真实运行轮数更新
@@ -233,7 +237,7 @@ def train_fedtps_task(ctx, args, get_setting_fn):
                 # 根据归一化的 Val MAE 保存最优模型权重
                 
                 # 早停裁判
-                is_best, should_stop = stopper.check_and_sync(norm_val_mae)
+                is_best, should_stop = stopper.check_and_sync(val_mae_raw)
                 if is_best:
                     best_norm_mae = norm_val_mae
                     best_epoch = epoch
@@ -323,8 +327,8 @@ def train_fedtps_task(ctx, args, get_setting_fn):
         print(f"Rank {ctx.rank}: 🚀 启动最终物理尺度 Test Set 评估...")
         model.eval()
         test_start_t = time.time()
-        test_mae, test_rmse, test_mape = 0.0, 0.0, 0.0
-        test_elements, valid_mape_count = 0, 0
+        test_mae, test_rmse, test_wape = 0.0, 0.0, 0.0
+        test_elements, valid_abs_target_sum = 0, 0
 
         with torch.no_grad():
             for batch in test_loader:
@@ -349,15 +353,13 @@ def train_fedtps_task(ctx, args, get_setting_fn):
                 test_rmse += np.sum((y_real - pred_real) ** 2)
                 test_elements += y_real.size
 
-                mask = y_real > 0.5
-                if np.sum(mask) > 0:
-                    test_mape += np.sum(np.abs(y_real[mask] - pred_real[mask]) / y_real[mask])
-                    valid_mape_count += np.sum(mask)
+                test_wape += sum_abs(y_real - pred_real)
+                valid_abs_target_sum += sum_abs(y_real)
 
         # 结算物理真实指标
         acc_mae = test_mae / test_elements
         acc_rmse = math.sqrt(test_rmse / test_elements)
-        acc_mape = (test_mape / valid_mape_count) * 100 if valid_mape_count > 0 else 0.0
+        acc_wape = (test_wape / valid_abs_target_sum) * 100 if valid_abs_target_sum > 0 else float("nan")
 
         eff_test_time = time.time() - test_start_t
         eff_train_time = total_train_time
@@ -386,6 +388,6 @@ def train_fedtps_task(ctx, args, get_setting_fn):
             print(f"Rank {ctx.rank}: FLOPs 估算失败，回退为 0.0。原因: {e}")
 
         # 传出 10 个返回值，完美适配外层统一落盘逻辑
-        return best_epoch, acc_mae, acc_rmse, acc_mape, eff_train_time, eff_val_time, eff_test_time, comm_params, actual_epochs, eff_flops
+        return (best_epoch, acc_mae, acc_rmse, acc_wape, eff_train_time, eff_val_time, eff_test_time, comm_params, actual_epochs, eff_flops, test_wape * 100.0, valid_abs_target_sum)
     else:
         return None

@@ -1,9 +1,11 @@
+from lib.lr_trials import record_validation, trial_directory
 import torch
 import random
 import numpy as np
 import math
 from transformers import TrainerCallback
 import os
+from lib.wape import sum_abs, wape_percent
 
 
 def synchronize_cuda_for_timing(device):
@@ -118,25 +120,17 @@ def MAE_torch(output, label):
 def RMSE_torch(output, label):
     return torch.sqrt(torch.mean((output - label)**2))
 
-def MAPE_torch(output, label):
-    mask = ~torch.isnan(label)
-    mask = mask.float()
-    mask /=  torch.mean((mask))
-    mask = torch.where(torch.isnan(mask), torch.zeros_like(mask), mask)
-    loss = 2.0 * (torch.abs(output - label) / (torch.abs(output) + torch.abs(label)))
-    loss = loss * mask
-    loss = torch.where(torch.isnan(loss), torch.zeros_like(loss), loss)
-    return torch.mean(loss)
-    # return torch.mean(torch.abs(output - label)/label)
+def WAPE_torch(output, label):
+    return wape_percent((output - label).abs().sum().item(), label.abs().sum().item())
 
 
 def All_Metrics(pred, true, mask1, mask2):
     mae  = MAE_torch(pred, true)
     rmse = RMSE_torch(pred, true)
-    mape = MAPE_torch(pred, true)
+    wape = WAPE_torch(pred, true)
     rrse = 0.0
     corr = 0.0
-    return mae, rmse, mape, rrse, corr
+    return mae, rmse, wape, rrse, corr
 
 # ==========================================
 #        Added for FedGODE Integration
@@ -165,14 +159,23 @@ def get_normalized_adj(A):
 
 
 
-def evaluate_client_model(model, val_loader, loss_func, scaler, device, forward_fn=None):
+def raw_absolute_error_sum(prediction, target, scaler):
+    """Sum errors after restoring the client's original target units."""
+    prediction = scaler.inverse_transform(prediction)
+    target = scaler.inverse_transform(target)
+    if isinstance(prediction, torch.Tensor):
+        return float((prediction - target).abs().sum().item())
+    return float(np.abs(prediction - target).sum())
+
+
+def evaluate_client_model(model, val_loader, loss_func, scaler, device, forward_fn=None, *, return_wape_stats=False):
     """
     Generic client-side evaluation helper.
     """
     model.eval()
-    test_loss, test_mae, test_rmse, test_mape = 0.0, 0.0, 0.0, 0.0
+    test_loss, test_mae, test_rmse, test_wape = 0.0, 0.0, 0.0, 0.0
     total_elements = 0
-    total_mask_elements = 0
+    target_abs_sum = 0
 
     with torch.no_grad():
         for batch in val_loader:
@@ -197,18 +200,18 @@ def evaluate_client_model(model, val_loader, loss_func, scaler, device, forward_
 
             y_real = scaler.inverse_transform(y_val).cpu().numpy()
             pred_real = scaler.inverse_transform(pred_val).cpu().numpy()
-            mask = y_real > 0.5
-            valid_elements = np.sum(mask)
-            if valid_elements > 0:
-                test_mape += np.sum(np.abs(y_real[mask] - pred_real[mask]) / y_real[mask])
-                total_mask_elements += valid_elements
+            test_wape += sum_abs(y_real - pred_real)
+            target_abs_sum += sum_abs(y_real)
 
     test_loss /= max(len(val_loader), 1)
     final_mae = (test_mae / max(total_elements, 1)) * scaler.metrics_coef
     final_rmse = math.sqrt(test_rmse / max(total_elements, 1)) * scaler.metrics_coef
-    final_mape = (test_mape / total_mask_elements) * 100.0 if total_mask_elements > 0 else 0.0
+    final_wape = (test_wape / target_abs_sum) * 100.0 if target_abs_sum > 0 else float("nan")
 
-    return test_loss, final_mae, final_rmse, final_mape
+    metrics = (test_loss, final_mae, final_rmse, final_wape)
+    if return_wape_stats:
+        return (*metrics, test_wape * 100.0, target_abs_sum)
+    return metrics
 
 
 def extract_ctx_data(ctx, data_list):
@@ -273,6 +276,7 @@ def federated_early_stopping(ctx, epoch, local_metric=None, global_es=None):
         if not isinstance(val_hosts, list): val_hosts = [val_hosts]
         
         avg_metric = sum([val_guest] + val_hosts) / len([val_guest] + val_hosts)
+        record_validation(epoch, [val_guest] + val_hosts)
         is_best, should_stop = global_es(avg_metric)
         
         signal = (is_best, should_stop)
@@ -407,7 +411,7 @@ class ExplicitEarlyStopper:
         
         current_dir = os.path.dirname(os.path.abspath(__file__))
         project_root = os.path.dirname(current_dir)
-        self.log_file = os.path.join(project_root, "logs", "early_stop_losses.csv")
+        self.log_file = os.path.join(trial_directory() or project_root, "logs", "early_stop_losses.csv")
         
         if self.ctx.is_on_guest:
             os.makedirs(os.path.dirname(self.log_file), exist_ok=True)
@@ -432,6 +436,7 @@ class ExplicitEarlyStopper:
             
             all_losses = [eval_loss] + host_losses_data
             avg_loss = float(np.mean(all_losses))
+            record_validation(self.epoch_counter, all_losses)
             
             is_best = avg_loss < (self.best_loss - self.min_delta)
             if is_best:

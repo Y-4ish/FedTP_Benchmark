@@ -145,6 +145,8 @@ parser.add_argument('--lr',
                     help='learning rate for solver',
                     type=float,
                     default=0.01)
+parser.add_argument('--benchmark_lr_value', type=float, default=None,
+                    help='Explicit constant benchmark learning rate; requires --benchmark_fixed_lr.')
 parser.add_argument('--benchmark_fixed_lr', action='store_true',
                     help='Keep every optimizer and scheduler at the benchmark learning rate 0.01.')
 
@@ -313,7 +315,7 @@ parser.add_argument('--sparsification_threshold', type=float, default=0.8,
                     help='FedMetro: Threshold to control sparsity during inference [cite: 308, 414]')
 
 parser.add_argument('--fedmetro_grad_clip', type=float, default=0.0,
-                    help='FedMetro: max gradient norm used to avoid non-finite federated updates. Set <=0 to disable.')
+                    help='Deprecated FedMetro option. Federated training uses the shared rolling P90 policy.')
 parser.add_argument('--fedmetro_max_steps', type=int, default=0,
                     help='FedMetro diagnostic: cap train/validation/test batches per round; 0 uses all batches.')
 
@@ -669,6 +671,12 @@ parser.add_argument('--sedlr_bayes_reopt_every',
 
 
 args, _ = parser.parse_known_args()
+if args.benchmark_lr_value is not None:
+    import math
+
+    if not args.benchmark_fixed_lr or not math.isfinite(args.benchmark_lr_value) or args.benchmark_lr_value <= 0:
+        parser.error("--benchmark_lr_value requires --benchmark_fixed_lr and a positive finite value")
+    args.lr = args.benchmark_lr_value
 if args.rounds is not None:
     args.epochs = args.rounds
 if args.epochs < 1:

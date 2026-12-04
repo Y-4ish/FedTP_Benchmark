@@ -1,3 +1,4 @@
+from lib.lr_trials import record_validation
 import copy
 import math
 import time
@@ -11,6 +12,7 @@ from privacy.runtime_protection import (
     protected_arbiter_put, record_he_ttp_downlink, unprotect_he_ttp_payload,
 )
 from privacy.attack_trace import capture_he_ttp_insider_upper_bound
+from lib.wape import sum_abs
 
 
 def _unwrap_ctx_payload(value):
@@ -65,9 +67,9 @@ def _eval_loader(model, loader, scaler, device):
     model.eval()
     abs_sum = 0.0
     sq_sum = 0.0
-    mape_sum = 0.0
+    wape_sum = 0.0
     elements = 0
-    mape_elements = 0
+    abs_target_sum = 0
     batches = 0
     with torch.no_grad():
         for x, y in loader:
@@ -88,22 +90,20 @@ def _eval_loader(model, loader, scaler, device):
             abs_sum += float(np.abs(diff).sum())
             sq_sum += float(np.square(diff).sum())
             elements += int(y_real.size)
-            mask = y_real > 0.5
-            if np.any(mask):
-                mape_sum += float((np.abs(diff[mask]) / y_real[mask]).sum() * 100.0)
-                mape_elements += int(mask.sum())
+            wape_sum += sum_abs(diff) * 100.0
+            abs_target_sum += sum_abs(y_real)
 
     mse = sq_sum / max(elements, 1)
     return {
         "mae": abs_sum / max(elements, 1),
         "mse": mse,
         "rmse": math.sqrt(mse),
-        "mape": mape_sum / max(mape_elements, 1) if mape_elements else 0.0,
+        "wape": wape_sum / abs_target_sum if abs_target_sum else float("nan"),
         "elements": elements,
         "abs_error_sum": abs_sum,
         "sq_error_sum": sq_sum,
-        "mape_error_sum": mape_sum,
-        "mape_elements": mape_elements,
+        "wape_numerator": wape_sum,
+        "abs_target_sum": abs_target_sum,
         "batches": batches,
     }
 
@@ -346,6 +346,9 @@ def train_fedagat_masked_global_id(ctx, args, get_setting, log_experiment_result
             val_payloads = [guest_val] + [_unwrap_ctx_payload(item) for item in hosts_val]
             total_elements = sum(max(1, int(item["elements"])) for item in val_payloads)
             global_mae = sum(float(item["mae"]) * max(1, int(item["elements"])) for item in val_payloads) / total_elements
+            record_validation(epoch + 1, [item["mae"] for item in val_payloads])
+            if getattr(args, "benchmark_lr_value", None) is not None:
+                global_mae = sum(float(item["mae"]) for item in val_payloads) / len(val_payloads)
             is_best = global_mae < best_global_mae - min_delta
             if is_best:
                 best_global_mae = global_mae
@@ -413,7 +416,7 @@ def train_fedagat_masked_global_id(ctx, args, get_setting, log_experiment_result
         acc_mae=round(test_stats["mae"], 4),
         acc_mse=round(test_stats["mse"], 4),
         acc_rmse=round(test_stats["rmse"], 4),
-        acc_mape=round(test_stats["mape"], 4),
+        acc_wape=round(test_stats["wape"], 4),
         eff_train_time=round(total_train_time, 2),
         eff_val_time=round(avg_val_time, 4),
         eff_test_time=round(eff_test_time, 4),
@@ -423,8 +426,8 @@ def train_fedagat_masked_global_id(ctx, args, get_setting, log_experiment_result
         acc_elements=test_stats["elements"],
         acc_abs_error_sum=test_stats["abs_error_sum"],
         acc_sq_error_sum=test_stats["sq_error_sum"],
-        acc_mape_error_sum=test_stats["mape_error_sum"],
-        acc_mape_elements=test_stats["mape_elements"],
+        acc_wape_numerator=test_stats["wape_numerator"],
+        acc_abs_target_sum=test_stats["abs_target_sum"],
     )
     print(
         f"Rank {ctx.rank}: [FedAGAT Masked] test_mae={test_stats['mae']:.4f} "

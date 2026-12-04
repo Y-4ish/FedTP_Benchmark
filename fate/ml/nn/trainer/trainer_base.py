@@ -19,6 +19,7 @@ import re
 import torch
 import torch.distributed as dist
 import math
+from functools import cached_property
 import sys
 from torch import nn
 from typing import Any, Dict, List, Tuple, Union, Callable
@@ -126,7 +127,22 @@ class _TrainingArguments(_hf_TrainingArguments):
     log_level: str = field(default="info")
     deepspeed: Optional[str] = field(default=None)
     save_safetensors: bool = field(default=False)
-    use_cpu: bool = field(default=True)
+    device_override: Optional[str] = field(default=None)
+
+    @cached_property
+    def _setup_devices(self):
+        if self.device_override is None:
+            return super()._setup_devices
+
+        device = torch.device(self.device_override)
+        self._n_gpu = 0
+        if device.type == "cuda":
+            if device.index is None:
+                device = torch.device("cuda", torch.cuda.current_device())
+            torch.cuda.set_device(device)
+            # Each FATE worker uses one requested GPU, even if others are visible.
+            self._n_gpu = 1
+        return device
 
     def __post_init__(self):
         self.push_to_hub = False

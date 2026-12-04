@@ -26,6 +26,7 @@ from config_args import args
 from lib.fedmssa_trainer import train_fedmssa_centralized_sim, train_fedmssa_standalone
 from lib.utils import init_seed
 import paradigm_results as _paradigm_results
+from lib.wape import sum_abs, client_mean_wape, pooled_wape
 
 
 _FALLBACK_RUN_ID = os.environ.get("BENCHMARK_RUN_ID") or os.environ.get("FCGCN_RUN_ID") or time.strftime("%Y%m%d_%H%M%S")
@@ -61,14 +62,12 @@ def row_sample_metrics(row):
     total_elements = _to_int_result(row.get("elements"))
     total_abs = _to_float_result(row.get("abs_error_sum"))
     total_sq = _to_float_result(row.get("sq_error_sum"))
-    total_mape = _to_float_result(row.get("mape_error_sum"))
-    total_mape_elements = _to_int_result(row.get("mape_elements"))
     if total_elements <= 0:
         return {
             "sample_mae": row.get("mae", ""),
             "sample_mse": row.get("mse", ""),
             "sample_rmse": row.get("rmse", ""),
-            "sample_mape": row.get("mape", ""),
+            "sample_wape": pooled_wape([row], numerator_key="wape_numerator", target_key="abs_target_sum"),
             "sample_elements": "",
         }
     sample_mse = total_sq / max(total_elements, 1)
@@ -76,7 +75,7 @@ def row_sample_metrics(row):
         "sample_mae": round(total_abs / max(total_elements, 1), 4),
         "sample_mse": round(sample_mse, 4),
         "sample_rmse": round(sample_mse ** 0.5, 4),
-        "sample_mape": round(total_mape / total_mape_elements, 4) if total_mape_elements else 0.0,
+        "sample_wape": pooled_wape([row], numerator_key="wape_numerator", target_key="abs_target_sum"),
         "sample_elements": total_elements,
     }
 
@@ -125,15 +124,15 @@ def write_summary_results(paradigm, raw_rows):
             "client_mae": round(sum(float(r["mae"]) for r in rows) / max(len(rows), 1), 4),
             "client_mse": round(sum(float(r["mse"]) for r in rows) / max(len(rows), 1), 4),
             "client_rmse": round(sum(float(r["rmse"]) for r in rows) / max(len(rows), 1), 4),
-            "client_mape": round(sum(float(r["mape"]) for r in rows) / max(len(rows), 1), 4),
+            "client_wape": client_mean_wape(rows),
             "mae": round(sum(float(r["mae"]) for r in rows) / max(len(rows), 1), 4),
             "mse": round(sum(float(r["mse"]) for r in rows) / max(len(rows), 1), 4),
             "rmse": round(sum(float(r["rmse"]) for r in rows) / max(len(rows), 1), 4),
-            "mape": round(sum(float(r["mape"]) for r in rows) / max(len(rows), 1), 4),
+            "wape": client_mean_wape(rows),
             "sample_mae": sample_metrics["sample_mae"],
             "sample_mse": sample_metrics["sample_mse"],
             "sample_rmse": sample_metrics["sample_rmse"],
-            "sample_mape": sample_metrics["sample_mape"],
+            "sample_wape": sample_metrics["sample_wape"],
             "sample_elements": sample_metrics["sample_elements"],
             "seed": seed,
         })
@@ -168,20 +167,20 @@ _FALLBACK_RESULT_FIELDNAMES = [
     "client_mae",
     "client_mse",
     "client_rmse",
-    "client_mape",
+    "client_wape",
     "mae",
     "mse",
     "rmse",
-    "mape",
+    "wape",
     "elements",
     "abs_error_sum",
     "sq_error_sum",
-    "mape_error_sum",
-    "mape_elements",
+    "wape_numerator",
+    "abs_target_sum",
     "sample_mae",
     "sample_mse",
     "sample_rmse",
-    "sample_mape",
+    "sample_wape",
     "sample_elements",
     "seed",
 ]
@@ -198,8 +197,8 @@ def _fallback_baseline_dirname(method):
 def _fallback_output_paths(paradigm, method):
     log_root = os.path.join(PROJECT_ROOT, f"{paradigm}_logs", _fallback_baseline_dirname(method))
     return (
-        os.path.join(log_root, f"training_paradigm_{paradigm}_raw.csv"),
-        os.path.join(log_root, f"training_paradigm_{paradigm}_summary.csv"),
+        os.path.join(log_root, f"training_paradigm_{paradigm}_wape_raw.csv"),
+        os.path.join(log_root, f"training_paradigm_{paradigm}_wape_summary.csv"),
     )
 
 
@@ -220,22 +219,18 @@ def _fallback_sample_level_metrics(rows):
     total_elements = sum(_to_int_result(r.get("elements")) for r in rows)
     total_abs = sum(_to_float_result(r.get("abs_error_sum")) for r in rows)
     total_sq = sum(_to_float_result(r.get("sq_error_sum")) for r in rows)
-    total_mape = sum(_to_float_result(r.get("mape_error_sum")) for r in rows)
-    total_mape_elements = sum(_to_int_result(r.get("mape_elements")) for r in rows)
 
     if total_elements == 0:
         total_elements = len(rows)
         total_abs = sum(float(r["mae"]) for r in rows)
         total_sq = sum(float(r["mse"]) for r in rows)
-        total_mape = sum(float(r["mape"]) for r in rows)
-        total_mape_elements = len(rows)
 
     sample_mse = total_sq / max(total_elements, 1)
     return {
         "sample_mae": round(total_abs / max(total_elements, 1), 4),
         "sample_mse": round(sample_mse, 4),
         "sample_rmse": round(sample_mse ** 0.5, 4),
-        "sample_mape": round(total_mape / total_mape_elements, 4) if total_mape_elements else 0.0,
+        "sample_wape": pooled_wape(rows, numerator_key="wape_numerator", target_key="abs_target_sum"),
         "sample_elements": total_elements,
     }
 
@@ -902,8 +897,8 @@ def test_metrics(model, loader, scaler, device):
     total_abs = 0.0
     total_sq = 0.0
     total_elements = 0
-    total_mape = 0.0
-    total_mape_elements = 0
+    total_wape = 0.0
+    total_abs_target_sum = 0
 
     with torch.no_grad():
         for batch in loader:
@@ -916,25 +911,23 @@ def test_metrics(model, loader, scaler, device):
             total_abs += np.abs(diff).sum()
             total_sq += np.square(diff).sum()
             total_elements += y_real.size
-            mask = y_real > 0.5
-            if np.any(mask):
-                total_mape += (np.abs(diff[mask]) / y_real[mask]).sum() * 100.0
-                total_mape_elements += int(mask.sum())
+            total_wape += sum_abs(diff) * 100.0
+            total_abs_target_sum += sum_abs(y_real)
 
     mae = total_abs / max(total_elements, 1)
     mse = total_sq / max(total_elements, 1)
     rmse = math.sqrt(mse)
-    mape = total_mape / total_mape_elements if total_mape_elements > 0 else 0.0
+    wape = total_wape / total_abs_target_sum if total_abs_target_sum > 0 else float("nan")
     return {
         "mae": round(float(mae), 4),
         "mse": round(float(mse), 4),
         "rmse": round(float(rmse), 4),
-        "mape": round(float(mape), 4),
+        "wape": round(float(wape), 4),
         "elements": int(total_elements),
         "abs_error_sum": float(total_abs),
         "sq_error_sum": float(total_sq),
-        "mape_error_sum": float(total_mape),
-        "mape_elements": int(total_mape_elements),
+        "wape_numerator": float(total_wape),
+        "abs_target_sum": float(total_abs_target_sum),
     }
 
 
@@ -943,8 +936,8 @@ def _metrics_from_loader(model, loader, scaler, device, forward_fn):
     total_abs = 0.0
     total_sq = 0.0
     total_elements = 0
-    total_mape = 0.0
-    total_mape_elements = 0
+    total_wape = 0.0
+    total_abs_target_sum = 0
 
     with torch.no_grad():
         for batch in loader:
@@ -957,22 +950,20 @@ def _metrics_from_loader(model, loader, scaler, device, forward_fn):
             total_abs += np.abs(diff).sum()
             total_sq += np.square(diff).sum()
             total_elements += y_real.size
-            mask = y_real > 0.5
-            if np.any(mask):
-                total_mape += (np.abs(diff[mask]) / y_real[mask]).sum() * 100.0
-                total_mape_elements += int(mask.sum())
+            total_wape += sum_abs(diff) * 100.0
+            total_abs_target_sum += sum_abs(y_real)
 
     mse = total_sq / max(total_elements, 1)
     return {
         "mae": round(float(total_abs / max(total_elements, 1)), 4),
         "mse": round(float(mse), 4),
         "rmse": round(float(math.sqrt(mse)), 4),
-        "mape": round(float(total_mape / total_mape_elements), 4) if total_mape_elements else 0.0,
+        "wape": round(float(total_wape / total_abs_target_sum), 4) if total_abs_target_sum else float("nan"),
         "elements": int(total_elements),
         "abs_error_sum": float(total_abs),
         "sq_error_sum": float(total_sq),
-        "mape_error_sum": float(total_mape),
-        "mape_elements": int(total_mape_elements),
+        "wape_numerator": float(total_wape),
+        "abs_target_sum": float(total_abs_target_sum),
     }
 
 
@@ -1248,8 +1239,8 @@ def _stfam_metrics(model, loader, scaler, device, v_d, p_embed):
     total_abs = 0.0
     total_sq = 0.0
     total_elements = 0
-    total_mape = 0.0
-    total_mape_elements = 0
+    total_wape = 0.0
+    total_abs_target_sum = 0
     y_sum = 0.0
     pred_sum = 0.0
     y_sq_sum = 0.0
@@ -1270,10 +1261,8 @@ def _stfam_metrics(model, loader, scaler, device, v_d, p_embed):
             pred_sum += pred_real.sum()
             y_sq_sum += np.square(y_real).sum()
             pred_sq_sum += np.square(pred_real).sum()
-            mask = y_real > 0.5
-            if np.any(mask):
-                total_mape += (np.abs(diff[mask]) / y_real[mask]).sum() * 100.0
-                total_mape_elements += int(mask.sum())
+            total_wape += sum_abs(diff) * 100.0
+            total_abs_target_sum += sum_abs(y_real)
 
     mae = total_abs / max(total_elements, 1)
     mse = total_sq / max(total_elements, 1)
@@ -1291,7 +1280,9 @@ def _stfam_metrics(model, loader, scaler, device, v_d, p_embed):
         "mae": round(float(mae), 4),
         "mse": round(float(mse), 4),
         "rmse": round(float(math.sqrt(mse)), 4),
-        "mape": round(float(total_mape / total_mape_elements), 4) if total_mape_elements else 0.0,
+        "wape": round(float(total_wape / total_abs_target_sum), 4) if total_abs_target_sum else float("nan"),
+        "wape_numerator": float(total_wape),
+        "abs_target_sum": float(total_abs_target_sum),
     }
 
 
@@ -1685,8 +1676,8 @@ def _stfam_upper_test_metrics(models, test_loaders, scalers, semantic_contexts, 
     total_abs = 0.0
     total_sq = 0.0
     total_elements = 0
-    total_mape = 0.0
-    total_mape_elements = 0
+    total_wape = 0.0
+    total_abs_target_sum = 0
     client_summaries = []
     with torch.no_grad():
         for client_idx, (model, loader, scaler, (v_d, p_embed)) in enumerate(
@@ -1718,10 +1709,8 @@ def _stfam_upper_test_metrics(models, test_loaders, scalers, semantic_contexts, 
                 pred_sum += pred_real.sum()
                 y_sq_sum += np.square(y_real).sum()
                 pred_sq_sum += np.square(pred_real).sum()
-                mask = y_real > 0.5
-                if np.any(mask):
-                    total_mape += (np.abs(diff[mask]) / y_real[mask]).sum() * 100.0
-                    total_mape_elements += int(mask.sum())
+                total_wape += sum_abs(diff) * 100.0
+                total_abs_target_sum += sum_abs(y_real)
             if client_elements:
                 y_mean = y_sum / client_elements
                 pred_mean = pred_sum / client_elements
@@ -1744,7 +1733,9 @@ def _stfam_upper_test_metrics(models, test_loaders, scalers, semantic_contexts, 
         "mae": round(float(total_abs / max(total_elements, 1)), 4),
         "mse": round(float(mse), 4),
         "rmse": round(float(math.sqrt(mse)), 4),
-        "mape": round(float(total_mape / total_mape_elements), 4) if total_mape_elements else 0.0,
+        "wape": round(float(total_wape / total_abs_target_sum), 4) if total_abs_target_sum else float("nan"),
+        "wape_numerator": float(total_wape),
+        "abs_target_sum": float(total_abs_target_sum),
     }
     for summary in client_summaries:
         print(
@@ -1757,7 +1748,7 @@ def _stfam_upper_test_metrics(models, test_loaders, scalers, semantic_contexts, 
     print(
         f"[STFAM centralized-upper][test overall] "
         f"MAE={metrics['mae']:.4f} MSE={metrics['mse']:.4f} "
-        f"RMSE={metrics['rmse']:.4f} MAPE={metrics['mape']:.4f}",
+        f"RMSE={metrics['rmse']:.4f} WAPE={metrics['wape']:.4f}",
         flush=True,
     )
     return metrics
@@ -2138,7 +2129,7 @@ def train_pfedctp_standalone(setting, opts):
 
 
 def _patch_fcfedgcn_adj_for_paradigm(setting, rank):
-    import pandas as pd
+    from lib.load_dataset import load_road_distances
 
     _, _, _, model, _, _, _, _, _, _, _ = setting
     if model is None or not hasattr(model, "adj"):
@@ -2155,7 +2146,7 @@ def _patch_fcfedgcn_adj_for_paradigm(setting, rank):
         )
         return
 
-    dist_df = pd.read_csv(dist_file)
+    dist_df = load_road_distances(dist_file, args.dataset_name)
     is_already_weight = dist_df["cost"].max() <= 1.0
     if is_already_weight:
         k = 8
@@ -2340,8 +2331,8 @@ def _fedostc_sim_test_metrics(client_models, server_model, global_edge_index, da
     total_abs = 0.0
     total_sq = 0.0
     total_elements = 0
-    total_mape = 0.0
-    total_mape_elements = 0
+    total_wape = 0.0
+    total_abs_target_sum = 0
 
     with torch.no_grad():
         for batch_parts in _fedostc_sim_batches(datasets, args.batch_size, shuffle=False, seed=args.seed):
@@ -2353,17 +2344,17 @@ def _fedostc_sim_test_metrics(client_models, server_model, global_edge_index, da
                 total_abs += np.abs(diff).sum()
                 total_sq += np.square(diff).sum()
                 total_elements += y_real.size
-                mask = y_real > 0.5
-                if np.any(mask):
-                    total_mape += (np.abs(diff[mask]) / y_real[mask]).sum() * 100.0
-                    total_mape_elements += int(mask.sum())
+                total_wape += sum_abs(diff) * 100.0
+                total_abs_target_sum += sum_abs(y_real)
 
     mse = total_sq / max(total_elements, 1)
     return {
         "mae": round(float(total_abs / max(total_elements, 1)), 4),
         "mse": round(float(mse), 4),
         "rmse": round(float(math.sqrt(mse)), 4),
-        "mape": round(float(total_mape / total_mape_elements), 4) if total_mape_elements else 0.0,
+        "wape": round(float(total_wape / total_abs_target_sum), 4) if total_abs_target_sum else float("nan"),
+        "wape_numerator": float(total_wape),
+        "abs_target_sum": float(total_abs_target_sum),
     }
 
 
@@ -2746,8 +2737,8 @@ def _fedgtp_sim_test_metrics(models, datasets, scalers, device):
     total_abs = 0.0
     total_sq = 0.0
     total_elements = 0
-    total_mape = 0.0
-    total_mape_elements = 0
+    total_wape = 0.0
+    total_abs_target_sum = 0
     with torch.no_grad():
         for batch_parts in _fedgtp_sim_batches(datasets, args.batch_size, shuffle=False, seed=args.seed):
             pred_parts, y_parts = _fedgtp_sim_forward(models, batch_parts, device)
@@ -2758,16 +2749,16 @@ def _fedgtp_sim_test_metrics(models, datasets, scalers, device):
                 total_abs += np.abs(diff).sum()
                 total_sq += np.square(diff).sum()
                 total_elements += y_real.size
-                mask = y_real > 0.5
-                if np.any(mask):
-                    total_mape += (np.abs(diff[mask]) / y_real[mask]).sum() * 100.0
-                    total_mape_elements += int(mask.sum())
+                total_wape += sum_abs(diff) * 100.0
+                total_abs_target_sum += sum_abs(y_real)
     mse = total_sq / max(total_elements, 1)
     return {
         "mae": round(float(total_abs / max(total_elements, 1)), 4),
         "mse": round(float(mse), 4),
         "rmse": round(float(math.sqrt(mse)), 4),
-        "mape": round(float(total_mape / total_mape_elements), 4) if total_mape_elements else 0.0,
+        "wape": round(float(total_wape / total_abs_target_sum), 4) if total_abs_target_sum else float("nan"),
+        "wape_numerator": float(total_wape),
+        "abs_target_sum": float(total_abs_target_sum),
     }
 
 
@@ -3350,20 +3341,20 @@ def _aggregate_metric_dicts(metric_dicts):
     total_elements = sum(_as_int(m.get("elements")) for m in metric_dicts)
     total_abs = sum(_as_float(m.get("abs_error_sum")) for m in metric_dicts)
     total_sq = sum(_as_float(m.get("sq_error_sum")) for m in metric_dicts)
-    total_mape = sum(_as_float(m.get("mape_error_sum")) for m in metric_dicts)
-    total_mape_elements = sum(_as_int(m.get("mape_elements")) for m in metric_dicts)
+    total_wape = sum(_as_float(m.get("wape_numerator")) for m in metric_dicts)
+    total_abs_target_sum = sum(_as_float(m.get("abs_target_sum")) for m in metric_dicts)
 
     mse = total_sq / max(total_elements, 1)
     return {
         "mae": round(float(total_abs / max(total_elements, 1)), 4),
         "mse": round(float(mse), 4),
         "rmse": round(float(math.sqrt(mse)), 4),
-        "mape": round(float(total_mape / total_mape_elements), 4) if total_mape_elements else 0.0,
+        "wape": round(float(total_wape / total_abs_target_sum), 4) if total_abs_target_sum else float("nan"),
         "elements": int(total_elements),
         "abs_error_sum": float(total_abs),
         "sq_error_sum": float(total_sq),
-        "mape_error_sum": float(total_mape),
-        "mape_elements": int(total_mape_elements),
+        "wape_numerator": float(total_wape),
+        "abs_target_sum": float(total_abs_target_sum),
     }
 
 
@@ -3623,8 +3614,8 @@ def _fedstn_sim_test_metrics(models, datasets, scalers, device):
     total_abs = 0.0
     total_sq = 0.0
     total_elements = 0
-    total_mape = 0.0
-    total_mape_elements = 0
+    total_wape = 0.0
+    total_abs_target_sum = 0
 
     with torch.no_grad():
         for batch_parts in _fedstn_sim_batches(datasets, args.batch_size, shuffle=False, seed=args.seed):
@@ -3636,17 +3627,17 @@ def _fedstn_sim_test_metrics(models, datasets, scalers, device):
                 total_abs += np.abs(diff).sum()
                 total_sq += np.square(diff).sum()
                 total_elements += y_real.size
-                mask = y_real > 0.5
-                if np.any(mask):
-                    total_mape += (np.abs(diff[mask]) / y_real[mask]).sum() * 100.0
-                    total_mape_elements += int(mask.sum())
+                total_wape += sum_abs(diff) * 100.0
+                total_abs_target_sum += sum_abs(y_real)
 
     mse = total_sq / max(total_elements, 1)
     return {
         "mae": round(float(total_abs / max(total_elements, 1)), 4),
         "mse": round(float(mse), 4),
         "rmse": round(float(math.sqrt(mse)), 4),
-        "mape": round(float(total_mape / total_mape_elements), 4) if total_mape_elements else 0.0,
+        "wape": round(float(total_wape / total_abs_target_sum), 4) if total_abs_target_sum else float("nan"),
+        "wape_numerator": float(total_wape),
+        "abs_target_sum": float(total_abs_target_sum),
     }
 
 
@@ -4120,8 +4111,8 @@ def _fedstg_centralized_test_metrics(client_model, server_model, static_adj, loa
     total_abs = 0.0
     total_sq = 0.0
     total_elements = 0
-    total_mape = 0.0
-    total_mape_elements = 0
+    total_wape = 0.0
+    total_abs_target_sum = 0
     with torch.no_grad():
         for batch in loader:
             batch = _move_batch(batch, device)
@@ -4132,22 +4123,20 @@ def _fedstg_centralized_test_metrics(client_model, server_model, static_adj, loa
             total_abs += np.abs(diff).sum()
             total_sq += np.square(diff).sum()
             total_elements += y_real.size
-            mask = y_real > 0.5
-            if np.any(mask):
-                total_mape += (np.abs(diff[mask]) / y_real[mask]).sum() * 100.0
-                total_mape_elements += int(mask.sum())
+            total_wape += sum_abs(diff) * 100.0
+            total_abs_target_sum += sum_abs(y_real)
 
     mse = total_sq / max(total_elements, 1)
     return {
         "mae": round(float(total_abs / max(total_elements, 1)), 4),
         "mse": round(float(mse), 4),
         "rmse": round(float(math.sqrt(mse)), 4),
-        "mape": round(float(total_mape / total_mape_elements), 4) if total_mape_elements else 0.0,
+        "wape": round(float(total_wape / total_abs_target_sum), 4) if total_abs_target_sum else float("nan"),
         "elements": int(total_elements),
         "abs_error_sum": float(total_abs),
         "sq_error_sum": float(total_sq),
-        "mape_error_sum": float(total_mape),
-        "mape_elements": int(total_mape_elements),
+        "wape_numerator": float(total_wape),
+        "abs_target_sum": float(total_abs_target_sum),
     }
 
 
@@ -4327,16 +4316,16 @@ def result_row(spec, dataset_name, feature, client, metrics):
         "client_mae": metrics["mae"],
         "client_mse": metrics["mse"],
         "client_rmse": metrics["rmse"],
-        "client_mape": metrics["mape"],
+        "client_wape": metrics["wape"] if math.isfinite(metrics["wape"]) else "N/A",
         "mae": metrics["mae"],
         "mse": metrics["mse"],
         "rmse": metrics["rmse"],
-        "mape": metrics["mape"],
+        "wape": metrics["wape"] if math.isfinite(metrics["wape"]) else "N/A",
         "elements": metrics.get("elements", ""),
         "abs_error_sum": metrics.get("abs_error_sum", ""),
         "sq_error_sum": metrics.get("sq_error_sum", ""),
-        "mape_error_sum": metrics.get("mape_error_sum", ""),
-        "mape_elements": metrics.get("mape_elements", ""),
+        "wape_numerator": metrics.get("wape_numerator", ""),
+        "abs_target_sum": metrics.get("abs_target_sum", ""),
         "seed": args.seed,
     }
     row.update(row_sample_metrics(row))

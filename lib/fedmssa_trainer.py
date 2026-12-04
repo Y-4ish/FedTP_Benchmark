@@ -1,9 +1,11 @@
+from lib.lr_trials import record_validation
 import copy
 import time
 
 import torch
 from torch.utils.data import DataLoader
 
+from lib.gradient_clipping import P90GradientClipper, enable_p90_gradient_clipping
 from config_args import args
 from lib.fedmssa_utils import (
     build_initial_basis_from_observation,
@@ -20,6 +22,7 @@ from lib.utils import align_prediction_and_target, extract_ctx_data
 from privacy.protection import l2_norm
 from privacy.runtime_protection import protected_arbiter_put
 from privacy.attack_trace import capture_revised_quantized_prediction
+from lib.wape import sum_abs
 
 
 def _clone_state_dict(state_dict):
@@ -128,11 +131,13 @@ def _local_phase1_objective(observation, basis, consensus_basis, dual=None):
     return total, metrics
 
 
-def _optimize_local_basis(observation, consensus_basis, args, dual=None):
+def _optimize_local_basis(observation, consensus_basis, args, dual=None, *, clipper=None):
     basis = consensus_basis.detach().clone()
     basis = orthonormalize_basis(basis, rank=basis.size(1))
     basis = basis.requires_grad_(True)
     optimizer = torch.optim.Adam([basis], lr=float(getattr(args, "fedmssa_impute_lr", 0.01)))
+    if clipper is not None:
+        clipper.attach(optimizer)
     last_metrics = None
 
     for _ in range(max(int(getattr(args, "fedmssa_impute_local_steps", 10)), 1)):
@@ -208,7 +213,7 @@ def _datasets_from_observations(observation_pack, basis):
 def _loader_metrics(model, loader, scaler, device):
     model.eval()
     total_abs, total_sq = 0.0, 0.0
-    total_mape, total_elements, total_mape_elements = 0.0, 0, 0
+    total_wape, total_elements, total_abs_target_sum = 0.0, 0, 0
 
     with torch.no_grad():
         for batch in loader:
@@ -224,26 +229,23 @@ def _loader_metrics(model, loader, scaler, device):
             total_sq += float((diff ** 2).sum())
             total_elements += int(y_real.size)
 
-            mask = y_real > 0.5
-            valid = int(mask.sum())
-            if valid > 0:
-                total_mape += float((abs(diff[mask]) / y_real[mask]).sum() * 100.0)
-                total_mape_elements += valid
+            total_wape += sum_abs(diff) * 100.0
+            total_abs_target_sum += sum_abs(y_real)
 
     mae = total_abs / max(total_elements, 1)
     mse = total_sq / max(total_elements, 1)
     rmse = mse ** 0.5
-    mape = total_mape / max(total_mape_elements, 1) if total_mape_elements > 0 else 0.0
+    wape = total_wape / total_abs_target_sum if total_abs_target_sum > 0 else float("nan")
     return {
         "mae": mae,
         "mse": mse,
         "rmse": rmse,
-        "mape": mape,
+        "wape": wape,
         "elements": total_elements,
         "abs_error_sum": total_abs,
         "sq_error_sum": total_sq,
-        "mape_error_sum": total_mape,
-        "mape_elements": total_mape_elements,
+        "wape_numerator": total_wape,
+        "abs_target_sum": total_abs_target_sum,
     }
 
 
@@ -428,13 +430,12 @@ def train_fedmssa_centralized_sim(settings, opts):
         for client in client_packages:
             client["model"].load_state_dict(global_state)
 
-        val_abs_sum, val_elements = 0.0, 0
+        client_val_maes = []
         for client in client_packages:
             val_metrics = _loader_metrics(client["model"], client["val_loader"], client["scaler"], device)
-            val_abs_sum += float(val_metrics["abs_error_sum"])
-            val_elements += int(val_metrics["elements"])
+            client_val_maes.append(float(val_metrics["mae"]))
 
-        global_val_mae = val_abs_sum / max(val_elements, 1)
+        global_val_mae = sum(client_val_maes) / len(client_val_maes)
         mean_train_loss = sum(train_losses) / max(len(train_losses), 1)
 
         if global_val_mae < best_val - getattr(opts, "min_delta", 0.0):
@@ -462,33 +463,33 @@ def train_fedmssa_centralized_sim(settings, opts):
     total = {
         "abs_error_sum": 0.0,
         "sq_error_sum": 0.0,
-        "mape_error_sum": 0.0,
+        "wape_numerator": 0.0,
         "elements": 0,
-        "mape_elements": 0,
+        "abs_target_sum": 0,
     }
     for client in client_packages:
         client["model"].load_state_dict(best_global_state)
         metrics = _loader_metrics(client["model"], client["test_loader"], client["scaler"], device)
         total["abs_error_sum"] += float(metrics["abs_error_sum"])
         total["sq_error_sum"] += float(metrics["sq_error_sum"])
-        total["mape_error_sum"] += float(metrics["mape_error_sum"])
+        total["wape_numerator"] += float(metrics["wape_numerator"])
         total["elements"] += int(metrics["elements"])
-        total["mape_elements"] += int(metrics["mape_elements"])
+        total["abs_target_sum"] += float(metrics["abs_target_sum"])
 
     mae = total["abs_error_sum"] / max(total["elements"], 1)
     mse = total["sq_error_sum"] / max(total["elements"], 1)
     rmse = mse ** 0.5
-    mape = total["mape_error_sum"] / max(total["mape_elements"], 1) if total["mape_elements"] > 0 else 0.0
+    wape = total["wape_numerator"] / total["abs_target_sum"] if total["abs_target_sum"] > 0 else float("nan")
     return {
         "mae": mae,
         "mse": mse,
         "rmse": rmse,
-        "mape": mape,
+        "wape": wape,
         "elements": total["elements"],
         "abs_error_sum": total["abs_error_sum"],
         "sq_error_sum": total["sq_error_sum"],
-        "mape_error_sum": total["mape_error_sum"],
-        "mape_elements": total["mape_elements"],
+        "wape_numerator": total["wape_numerator"],
+        "abs_target_sum": total["abs_target_sum"],
     }
 
 
@@ -631,10 +632,13 @@ def train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None):
 
             _broadcast_to_clients(f"fedmssa_phase2_weights_{round_idx}", [global_state] * args.num_clients)
             validation = _collect_client_payloads(f"fedmssa_phase2_val_{round_idx}")
-            total_abs = sum(float(item["val_abs_error_sum"]) for item in validation)
-            total_elements = sum(int(item["val_elements"]) for item in validation)
-            global_val_mae = total_abs / max(total_elements, 1)
+            global_val_mae = sum(
+                float(item["val_abs_error_sum"]) / max(int(item["val_elements"]), 1)
+                for item in validation
+            ) / len(validation)
             actual_rounds = round_idx + 1
+            record_validation(planned_basis_rounds + actual_rounds,
+                              [item["val_abs_error_sum"] / max(int(item["val_elements"]), 1) for item in validation])
 
             if global_val_mae < best_val_mae - float(getattr(args, "fedmssa_min_delta", 0.0)):
                 best_val_mae = global_val_mae
@@ -691,6 +695,7 @@ def train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None):
     elif hasattr(loss_func, "to"):
         loss_func = loss_func.to(device)
 
+    enable_p90_gradient_clipping(optimizer, f"FedmSSA rank={ctx.rank} forecaster")
     observation_pack = _build_split_observations(setting, rank_offset=ctx.rank)
     local_init_basis = build_initial_basis_from_observation(
         observation_pack["train"]["page_matrix_obs"],
@@ -712,8 +717,11 @@ def train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None):
     rho = max(float(getattr(args, "fedmssa_consensus_weight", 1.0)), 1e-8)
     last_phase1_metrics = None
     phase1_clip = None
+    basis_clipper = P90GradientClipper(f"FedmSSA rank={ctx.rank} imputation")
     for round_idx in range(planned_basis_rounds):
-        local_basis, metrics = _optimize_local_basis(observation_pack["train"], consensus_basis, args, dual)
+        local_basis, metrics = _optimize_local_basis(
+            observation_pack["train"], consensus_basis, args, dual, clipper=basis_clipper
+        )
         last_phase1_metrics = metrics
         shifted_basis = local_basis + dual / rho
         if args.protection == "dp":
@@ -840,12 +848,12 @@ def train_fedmssa_task(ctx, args, setting=None, get_setting_fn=None):
         int(final_payload["best_round"]),
         test_metrics["mae"],
         test_metrics["rmse"],
-        test_metrics["mape"],
+        test_metrics["wape"],
         test_metrics["elements"],
         test_metrics["abs_error_sum"],
         test_metrics["sq_error_sum"],
-        test_metrics["mape_error_sum"],
-        test_metrics["mape_elements"],
+        test_metrics["wape_numerator"],
+        test_metrics["abs_target_sum"],
         total_train_time,
         total_val_time / max(actual_rounds, 1),
         eff_test_time,

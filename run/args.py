@@ -1,8 +1,10 @@
+from pathlib import Path
+
 # config.py
 import os
 
 # 数据集基础目录 (输入和输出都在这里面的子文件夹)
-DATA_DIR = "/home/zzh/ymy/Fed/data"
+DATA_DIR = str(Path(__file__).resolve().parents[1] / "data")
 
 # 统一的 NYC 节假日集合 (按文档 7.1)
 NYC_HOLIDAYS = {

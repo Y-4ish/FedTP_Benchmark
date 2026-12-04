@@ -25,6 +25,7 @@ from lib.load_dataset import load_dataset
 # x = torch.tensor([[-1], [0], [1]], dtype=torch.float)
 
 from torch_geometric.data import Data
+from lib.wape import sum_abs, wape_percent
 
 
 class GCNModule(nn.Module):
@@ -341,32 +342,14 @@ if __name__ == '__main__':
     plt.legend()
     plt.show()
 
-    def MAPE_torch1(output, label):
-        mask = ~torch.isnan(label)
-        mask = mask.float()
-        mask /= torch.mean((mask))
-        mask = torch.where(torch.isnan(mask), torch.zeros_like(mask), mask)
-        loss = 2.0 * (torch.abs(output - label) / (torch.abs(output) + torch.abs(label)))
-        loss = loss * mask
-        loss = torch.where(torch.isnan(loss), torch.zeros_like(loss), loss)
-        return torch.mean(loss)
-
-    def MAPE_torch2(output, label):
-        loss = 2.0 * (torch.abs(output - label) / (torch.abs(output) + torch.abs(label)))
-        loss = torch.where(torch.isnan(loss), torch.zeros_like(loss), loss)
-        return torch.mean(loss)
-
-        # print("upload test")
     model.eval()
     epoch_loss = []
     metrics_d = {'mae': 0,
                  'rmse': 0,
                  'mse': 0,
-                 'mape': 0}
+                 'wape': 0}
+    absolute_error = absolute_target = 0.0
 
-    mape_loss = []
-    mape_loss1 = 0
-    mape_loss2 = 0
 
     for i, (data, y) in enumerate(test_loader):
         ypred = model(data)
@@ -374,31 +357,26 @@ if __name__ == '__main__':
         epoch_loss.append(loss.item())
         if i % 50 == 0:
             print("Test [%.2fs] it %d, loss %.4f" % (time.time() - start_time, i, loss.item()))
-        mape_loss.append(((ypred - y) / y).abs().mean().item())
         y_cpu = y.cpu().detach().numpy()
         y_pred_cpu = ypred.cpu().detach().numpy()
         metrics_d['mae'] += np.sum(np.abs(y_cpu - y_pred_cpu)).item() / T_out / A_norm.shape[0]
         metrics_d['rmse'] += np.sum((y_cpu - y_pred_cpu) ** 2).item() / T_out / A_norm.shape[0]
         metrics_d['mse'] += np.sum((y_cpu - y_pred_cpu) ** 2).item() / T_out / A_norm.shape[0]
-        metrics_d['mape'] += np.sum(np.abs((y_cpu - y_pred_cpu) / y_cpu) * 100).item() / T_out / A_norm.shape[0]
+        y_raw = scaler.inverse_transform(y_cpu)
+        prediction_raw = scaler.inverse_transform(y_pred_cpu)
+        absolute_error += sum_abs(prediction_raw - y_raw)
+        absolute_target += sum_abs(y_raw)
 
-        mape_loss1 += MAPE_torch1(ypred, y).item()
-        mape_loss2 += MAPE_torch2(ypred, y).item()
 
-    mape_loss1 /= len(test_loader)
-    mape_loss2 /= len(test_loader)
-    print("MAPE_torch1", mape_loss1)
-    print("MAPE_torch2", mape_loss2)
 
     target_eval_loss = np.mean(np.array(epoch_loss)).item()
     print(target_eval_loss)
-    print(np.mean(np.array(mape_loss)).item())
     print(metrics_d)
     print(len(testSet), scaler.metrics_coef)
     metrics_d['mae'] = metrics_d['mae'] / len(testSet) * scaler.metrics_coef
     metrics_d['rmse'] = math.sqrt(metrics_d['rmse'] / len(testSet)) * scaler.metrics_coef
     metrics_d['mse'] = metrics_d['mse'] / len(testSet) * scaler.metrics_coef * scaler.metrics_coef
-    metrics_d['mape'] = metrics_d['mape'] / len(testSet)
+    metrics_d['wape'] = wape_percent(absolute_error, absolute_target)
 
     print(metrics_d)
 

@@ -5,13 +5,14 @@ import numpy as np
 import pandas as pd
 from torch.utils.data import Dataset, DataLoader
 import torch_geometric.utils as pyg_utils
+from lib.load_dataset import load_road_distances
 
 def build_global_data(dataset_name, num_global_nodes, project_root):
     print(f"[{dataset_name}] 正在构建 STFAM 全局数据 (D, P)...")
     D_matrix = np.zeros((num_global_nodes, num_global_nodes), dtype=np.float32)
     dist_path = os.path.join(project_root, f'data/{dataset_name}/distance.csv')
     if os.path.exists(dist_path):
-        dist_df = pd.read_csv(dist_path)
+        dist_df = load_road_distances(dist_path, dataset_name)
         for _, row in dist_df.iterrows():
             src, dst, cost = int(row['from']), int(row['to']), float(row['cost'])
             if src < num_global_nodes and dst < num_global_nodes:

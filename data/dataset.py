@@ -7,7 +7,7 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-DATA_DIR = "/home/zzh/ymy/Fed/data"
+DATA_DIR = os.path.dirname(os.path.abspath(__file__))
 
 _GRID_BASE_CACHE = {}
 _GRID_ADJ_CACHE = {}

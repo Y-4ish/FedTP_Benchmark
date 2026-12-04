@@ -8,7 +8,9 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, RandomSampler, Subset, TensorDataset
 
 # 引入早停与异常工具
+from lib.utils import raw_absolute_error_sum
 from lib.utils import ExplicitEarlyStopper, EarlyStopSignal
+from lib.wape import sum_abs
 
 def _unwrap_ctx_payload(payload: Any) -> Any:
     if isinstance(payload, list):
@@ -184,21 +186,24 @@ def train_pfedctp(ctx, args, get_setting_fn):
                 model.eval()
                 val_start_t = time.time() # 【新增】计时开始
                 val_mae_norm, val_elements = 0.0, 0
+                val_abs_raw = 0.0
                 with torch.no_grad():
                     for x_val, y_val in val_loader:
                         x_val, y_val = x_val.to(args.device), y_val.to(args.device)
                         pred_val = model(x_val)
                         pred_val, y_val = _align_pred_target(pred_val, y_val)
                         val_mae_norm += torch.abs(pred_val - y_val).sum().item()
+                        val_abs_raw += raw_absolute_error_sum(pred_val, y_val, scaler)
                         val_elements += y_val.numel()
                 
                 total_val_time += (time.time() - val_start_t) # 【新增】累加耗时
                 avg_val_mae_norm = val_mae_norm / max(1, val_elements)
+                val_mae_raw = val_abs_raw / max(val_elements, 1)
                 
                 print(f"Client {ctx.rank} Stage-1 Epoch {epoch} | Train Loss(Norm): {avg_loss_norm:.4f} | Val MAE(Norm): {avg_val_mae_norm:.4f}")
 
                 actual_stage1_epochs = epoch + 1
-                is_best, should_stop = stopper.check_and_sync(float(avg_val_mae_norm))
+                is_best, should_stop = stopper.check_and_sync(val_mae_raw)
                 if is_best:
                     best_norm_mae = avg_val_mae_norm
                     best_epoch = epoch
@@ -259,21 +264,24 @@ def train_pfedctp(ctx, args, get_setting_fn):
                 model.eval()
                 val_start_t = time.time() # 【新增】计时开始
                 val_mae_norm, val_elements = 0.0, 0
+                val_abs_raw = 0.0
                 with torch.no_grad():
                     for x_val, y_val in val_loader:
                         x_val, y_val = x_val.to(args.device), y_val.to(args.device)
                         pred_val = model(x_val)
                         pred_val, y_val = _align_pred_target(pred_val, y_val)
                         val_mae_norm += torch.abs(pred_val - y_val).sum().item()
+                        val_abs_raw += raw_absolute_error_sum(pred_val, y_val, scaler)
                         val_elements += y_val.numel()
                 
                 total_val_time += (time.time() - val_start_t) # 【新增】累加耗时
                 avg_val_mae_norm = val_mae_norm / max(1, val_elements)
+                val_mae_raw = val_abs_raw / max(val_elements, 1)
                 
                 print(f"Client {ctx.rank}: [微调] Epoch {ft_epoch} | Val MAE(Norm): {avg_val_mae_norm:.4f}")
                 
-                if avg_val_mae_norm < best_norm_mae:
-                    best_norm_mae = avg_val_mae_norm
+                if val_mae_raw < best_norm_mae:
+                    best_norm_mae = val_mae_raw
                     best_model_wts = _clone_state_dict(model.state_dict())
                     
                 actual_stage2_epochs = ft_epoch + 1
@@ -289,8 +297,8 @@ def train_pfedctp(ctx, args, get_setting_fn):
             model.load_state_dict(best_model_wts)
         
         model.eval()
-        test_mae, test_rmse, test_mape = 0.0, 0.0, 0.0
-        test_elements, valid_mape_count = 0, 0
+        test_mae, test_rmse, test_wape = 0.0, 0.0, 0.0
+        test_elements, valid_abs_target_sum = 0, 0
         test_start_t = time.time()
         
         with torch.no_grad():
@@ -306,14 +314,12 @@ def train_pfedctp(ctx, args, get_setting_fn):
                 test_rmse += np.sum((y_real - pred_real) ** 2)
                 test_elements += y_real.size
                 
-                mask = y_real > 0.5
-                if np.sum(mask) > 0:
-                    test_mape += np.sum(np.abs(y_real[mask] - pred_real[mask]) / y_real[mask])
-                    valid_mape_count += np.sum(mask)
+                test_wape += sum_abs(y_real - pred_real)
+                valid_abs_target_sum += sum_abs(y_real)
 
         final_acc_mae = test_mae / max(1, test_elements)
         final_acc_rmse = math.sqrt(test_rmse / max(1, test_elements))
-        final_acc_mape = (test_mape / valid_mape_count) * 100 if valid_mape_count > 0 else 0.0
+        final_acc_wape = (test_wape / valid_abs_target_sum) * 100 if valid_abs_target_sum > 0 else float("nan")
         
         eff_test_time = time.time() - test_start_t
         total_train_time = time.time() - start_time - eff_test_time - total_val_time # 精确扣除测试和验证时间
@@ -334,11 +340,13 @@ def train_pfedctp(ctx, args, get_setting_fn):
             pass
 
         # 【修改】将 eff_val_time 加入返回值，严格对齐 fate_main 解包
+        wape_numerator = test_wape * 100.0 if run_finetune else 0.0
+        abs_target_sum = valid_abs_target_sum if run_finetune else 0.0
         return (
             best_epoch,
             final_acc_mae,
             final_acc_rmse,
-            final_acc_mape,
+            final_acc_wape,
             total_train_time,
             eff_val_time,    # <--- 这里是你要的验证耗时
             eff_test_time,
@@ -347,5 +355,4 @@ def train_pfedctp(ctx, args, get_setting_fn):
             actual_stage2_epochs,
             eff_flops,
             run_finetune,
-            int(target_rank),
-        )
+            int(target_rank), wape_numerator, abs_target_sum)

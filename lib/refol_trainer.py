@@ -1,7 +1,8 @@
 import time
 import copy
 import torch
-import pandas as pd
+from lib.gradient_clipping import enable_p90_gradient_clipping
+from lib.load_dataset import load_road_distances
 import numpy as np
 import scipy.stats
 import math
@@ -12,12 +13,14 @@ import traceback
 import hashlib
 from torch.utils.data._utils.collate import default_collate
 from model.refol_nets import AttGCN, GRU
+from lib.utils import raw_absolute_error_sum
 from lib.utils import ExplicitEarlyStopper, synchronize_cuda_for_timing
 from privacy.protection import l2_norm
 from privacy.runtime_protection import (
     protected_arbiter_put, record_he_ttp_downlink, unprotect_he_ttp_payload,
 )
 from privacy.attack_trace import capture_revised_quantized_prediction
+from lib.wape import sum_abs
 
 
 def _state_fingerprint(state_dict):
@@ -126,8 +129,10 @@ def get_client_edge_index(active_clients_info, dataset_name):
     dist_file = f'data/{dataset_name}/distance.csv'
     
     try:
-        dist_df = pd.read_csv(dist_file)
+        dist_df = load_road_distances(dist_file, dataset_name)
     except Exception as e:
+        if dataset_name == "PeMS03" and os.path.isfile(dist_file):
+            raise
         print(f"[Warning] 无法读取 {dist_file}，将退化为全连接图进行聚合。原因: {e}")
         src, dst = [], []
         for i in range(num_active + 1):
@@ -370,6 +375,7 @@ def run_refol_client(ctx, args, setting, total_rounds):
     local_model = model.to(args.device)
     # Benchmark-wide optimizer requirement overrides the author's SGD update.
     optimizer = torch.optim.Adam(local_model.parameters(), lr=args.lr)
+    enable_p90_gradient_clipping(optimizer, f"REFOL rank={ctx.rank} client")
     print(
         f"[REFOL-Reproducibility] rank={ctx.rank} initial_gru_sha256="
         f"{_state_fingerprint(local_model.state_dict())}",
@@ -534,6 +540,7 @@ def run_refol_client(ctx, args, setting, total_rounds):
         val_start = time.time()
         local_model.eval()
         val_mae_norm = 0.0
+        val_abs_raw = 0.0
         val_elements = 0
         
         with torch.no_grad():
@@ -555,18 +562,20 @@ def run_refol_client(ctx, args, setting, total_rounds):
                 
                 if v_out.shape != vy.shape: v_out = v_out.reshape_as(vy)
                 val_mae_norm += torch.sum(torch.abs(v_out - vy)).item()
+                val_abs_raw += raw_absolute_error_sum(v_out, vy, scaler)
                 val_elements += vy.numel()
                 
         local_norm_mae = float(val_mae_norm / val_elements)
+        val_mae_raw = val_abs_raw / max(val_elements, 1)
         total_val_time += (time.time() - val_start)
         
         if rround % 10 == 0 or rround == 1:
             print(f"Client {ctx.rank} Round {rround} | 归一化 Val MAE: {local_norm_mae:.4f}")
 
         if node_stopper:
-            is_best, should_stop = node_stopper.step(rround - 1, local_norm_mae)
+            is_best, should_stop = node_stopper.step(rround - 1, val_mae_raw)
         else:
-            stop_decision = stopper.check_and_sync(local_norm_mae)
+            stop_decision = stopper.check_and_sync(val_mae_raw)
             is_best = bool(getattr(stop_decision, "is_best", False))
             should_stop = bool(stop_decision)
         # Preserve the client's online state from the collectively selected round.
@@ -606,8 +615,8 @@ def run_refol_client(ctx, args, setting, total_rounds):
     local_model.eval()
     synchronize_cuda_for_timing(args.device)
     test_start_t = time.perf_counter()
-    test_mae, test_rmse, test_mape = 0.0, 0.0, 0.0
-    test_elements, valid_test_mape_count = 0, 0
+    test_mae, test_rmse, test_wape = 0.0, 0.0, 0.0
+    test_elements, valid_test_abs_target_sum = 0, 0
     test_batches = 0
     
     with torch.no_grad():
@@ -641,15 +650,12 @@ def run_refol_client(ctx, args, setting, total_rounds):
             test_rmse += np.sum((y_real - pred_real) ** 2)
             test_elements += y_real.size
             
-            mask = y_real > 0.5
-            if np.sum(mask) > 0:
-                test_mape += np.sum(np.abs(y_real[mask] - pred_real[mask]) / y_real[mask])
-                valid_test_mape_count += np.sum(mask)
-                
+            test_wape += sum_abs(y_real - pred_real)
+            valid_test_abs_target_sum += sum_abs(y_real)
     acc_mae = round(test_mae / test_elements, 4)
     acc_rmse = round(math.sqrt(test_rmse / test_elements), 4)
     acc_mse = round(acc_rmse ** 2, 4)
-    acc_mape = round((test_mape / valid_test_mape_count) * 100.0 if valid_test_mape_count > 0 else 0.0, 4)
+    acc_wape = round((test_wape / valid_test_abs_target_sum) * 100.0 if valid_test_abs_target_sum > 0 else float("nan"), 4)
     synchronize_cuda_for_timing(args.device)
     eff_test_time = round(time.perf_counter() - test_start_t, 4)
     print(
@@ -687,7 +693,7 @@ def run_refol_client(ctx, args, setting, total_rounds):
         eff_flops = 0.0
 
     if node_stopper:
-        return (max(best_epoch, 1) - 1, acc_mae, acc_rmse, acc_mape, "", "", "", "", "",
+        return (max(best_epoch, 1) - 1, acc_mae, acc_rmse, acc_wape, test_elements, test_mae, test_rmse, test_wape * 100.0, valid_test_abs_target_sum,
                 total_train_time, total_val_time / max(actual_epochs, 1),
                 eff_test_time, eff_comm_size_mb, actual_epochs, eff_flops)
 
@@ -702,7 +708,8 @@ def run_refol_client(ctx, args, setting, total_rounds):
         acc_mae=acc_mae, 
         acc_mse=acc_mse, 
         acc_rmse=acc_rmse, 
-        acc_mape=acc_mape,
+        acc_wape=acc_wape,
+        acc_wape_numerator=test_wape * 100.0, acc_abs_target_sum=valid_test_abs_target_sum,
         eff_train_time=round(total_train_time, 2), 
         eff_val_time=round(total_val_time / actual_epochs, 4) if actual_epochs > 0 else 0.0, 
         eff_test_time=eff_test_time,

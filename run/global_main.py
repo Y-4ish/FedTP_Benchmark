@@ -206,7 +206,7 @@ def train_fedmssa_uneven_centralized_sim(settings, opts):
         if patience_count >= opts.patience:
             break
 
-    totals = {"abs_error_sum": 0.0, "sq_error_sum": 0.0, "mape_error_sum": 0.0, "elements": 0, "mape_elements": 0}
+    totals = {"abs_error_sum": 0.0, "sq_error_sum": 0.0, "wape_numerator": 0.0, "elements": 0, "abs_target_sum": 0}
     for client in clients:
         client["model"].load_state_dict(best_global_state)
         metrics = _loader_metrics(client["model"], client["test_loader"], client["scaler"], device)
@@ -217,7 +217,7 @@ def train_fedmssa_uneven_centralized_sim(settings, opts):
         "mae": totals["abs_error_sum"] / max(totals["elements"], 1),
         "mse": mse,
         "rmse": mse ** 0.5,
-        "mape": totals["mape_error_sum"] / max(totals["mape_elements"], 1) if totals["mape_elements"] else 0.0,
+        "wape": totals["wape_numerator"] / totals["abs_target_sum"] if totals["abs_target_sum"] else float("nan"),
         **totals,
     }
 

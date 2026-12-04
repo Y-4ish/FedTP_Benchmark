@@ -110,7 +110,10 @@ def _align_twomgtcn_batch(x, pred, y, model):
     if pred.dim() == 4 and y.dim() == 4 and pred.shape[1] == y.shape[2] and pred.shape[2] == y.shape[1]:
         pred = pred.transpose(1, 2).contiguous()
     return pred
+from lib.gradient_clipping import enable_p90_gradient_clipping
+from lib.utils import raw_absolute_error_sum
 from lib.utils import ExplicitEarlyStopper, EarlyStopSignal # 去掉了 evaluate_client_model，我们自己写
+from lib.wape import sum_abs
 
 def compute_lfac(features):
     """
@@ -189,6 +192,7 @@ def train_twomgtcn_task(ctx, args, get_setting):
             flush=True,
         )
         optimizer = _configure_twomgtcn_runtime(model, args, optimizer)
+        enable_p90_gradient_clipping(optimizer, f"TwoMGTCN rank={ctx.rank} client")
         lfac_alpha = _env_float("TWOMGTCN_LFAC_ALPHA", 0.001)
         print(f"[2MGTCN Client {ctx.rank}] lfac_alpha={lfac_alpha}", flush=True)
         
@@ -208,7 +212,7 @@ def train_twomgtcn_task(ctx, args, get_setting):
             flush=True,
         )
         
-        best_mae, best_rmse, best_mape, best_epoch = float('inf'), float('inf'), float('inf'), -1
+        best_mae, best_rmse, best_wape, best_epoch = float('inf'), float('inf'), float('inf'), -1
         best_model_wts = None
         
         total_train_time, total_val_time = 0.0, 0.0
@@ -261,7 +265,6 @@ def train_twomgtcn_task(ctx, args, get_setting):
                         optimizer.zero_grad()
                         continue # 跳过这一轮参数更
                         
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
                     optimizer.step()
                     epoch_loss += loss.item()
                     
@@ -281,9 +284,10 @@ def train_twomgtcn_task(ctx, args, get_setting):
                 # ========================================================
                 model.eval()
                 val_start = time.time()
-                val_mae, val_mse, val_rmse, val_mape = 0.0, 0.0, 0.0, 0.0
+                val_mae, val_mse, val_rmse, val_wape = 0.0, 0.0, 0.0, 0.0
+                val_abs_raw = 0.0
                 total_val_elements = 0
-                valid_val_mape_count = 0
+                valid_val_abs_target_sum = 0
                 
                 with torch.no_grad():
                     for batch in val_loader:
@@ -302,33 +306,33 @@ def train_twomgtcn_task(ctx, args, get_setting):
                         # 👉 1. 在归一化数据上算 MAE 和 MSE (速度快，用于早停判定)
                         y_cpu, pred_cpu = y_val.cpu().numpy(), pred_val.cpu().numpy()
                         val_mae += np.sum(np.abs(y_cpu - pred_cpu))
+                        val_abs_raw += raw_absolute_error_sum(pred_cpu, y_cpu, scaler)
                         val_mse += np.sum((y_cpu - pred_cpu) ** 2)
                         total_val_elements += y_val.numel()
 
-                        # 👉 2. 单独为 MAPE 进行反归一化 (保证分母有物理意义)
+                        # 👉 2. 单独为 WAPE 进行反归一化 (保证分母有物理意义)
                         y_real = scaler.inverse_transform(y_val).cpu().numpy()
                         pred_real = scaler.inverse_transform(pred_val).cpu().numpy()
                         
                         # 过滤掉极小值(比如流量<0.5辆车)，防止除零错乱
-                        mask = y_real > 0.5
-                        if np.sum(mask) > 0:
-                            val_mape += np.sum(np.abs(y_real[mask] - pred_real[mask]) / y_real[mask])
-                            valid_val_mape_count += np.sum(mask)
+                        val_wape += sum_abs(y_real - pred_real)
+                        valid_val_abs_target_sum += sum_abs(y_real)
 
                 # 结算 4 大指标
                 norm_val_mae = float(val_mae / total_val_elements)
+                val_mae_raw = val_abs_raw / max(total_val_elements, 1)
                 norm_val_mse = float(val_mse / total_val_elements)
                 norm_val_rmse = math.sqrt(norm_val_mse)
-                real_val_mape = float(val_mape / valid_val_mape_count * 100.0) if valid_val_mape_count > 0 else 0.0
+                real_val_wape = float(val_wape / valid_val_abs_target_sum * 100.0) if valid_val_abs_target_sum > 0 else float("nan")
                 
                 total_val_time += (time.time() - val_start)
                 actual_epochs = epoch + 1
                 
              
-                print(f"   ---> [验证结果] Client {ctx.rank} Epoch {epoch} | eval_mae: {norm_val_mae:.4f} | eval_rmse: {norm_val_rmse:.4f} | eval_mse: {norm_val_mse:.4f} | eval_mape: {real_val_mape:.4f}")
+                print(f"   ---> [验证结果] Client {ctx.rank} Epoch {epoch} | eval_mae: {norm_val_mae:.4f} | eval_rmse: {norm_val_rmse:.4f} | eval_mse: {norm_val_mse:.4f} | eval_wape: {real_val_wape:.4f}")
 
                 
-                is_best, should_stop = stopper.check_and_sync(norm_val_mae)
+                is_best, should_stop = stopper.check_and_sync(val_mae_raw)
                 if is_best:
                     best_mae, best_rmse, best_epoch = norm_val_mae, norm_val_rmse, epoch
                     best_model_wts = copy.deepcopy(model.state_dict())
@@ -351,8 +355,8 @@ def train_twomgtcn_task(ctx, args, get_setting):
         model.eval()
         test_start = time.time()
         
-        test_mae, test_rmse, test_mape = 0.0, 0.0, 0.0
-        test_elements, valid_test_mape_count = 0, 0
+        test_mae, test_rmse, test_wape = 0.0, 0.0, 0.0
+        test_elements, valid_test_abs_target_sum = 0, 0
         
         with torch.no_grad():
             for batch in test_loader:
@@ -377,18 +381,16 @@ def train_twomgtcn_task(ctx, args, get_setting):
                 test_rmse += np.sum((y_real - pred_real) ** 2)
                 test_elements += y_real.size
                 
-                # 过滤极小值，计算真实 MAPE
-                mask = y_real > 0.5
-                if np.sum(mask) > 0:
-                    test_mape += np.sum(np.abs(y_real[mask] - pred_real[mask]) / y_real[mask])
-                    valid_test_mape_count += np.sum(mask)
+                # 过滤极小值，计算真实 WAPE
+                test_wape += sum_abs(y_real - pred_real)
+                valid_test_abs_target_sum += sum_abs(y_real)
 
         # 结算最终的物理指标 (写进 CSV 的数据)
         acc_mae = test_mae / test_elements
         acc_rmse = math.sqrt(test_rmse / test_elements)
-        acc_mape = (test_mape / valid_test_mape_count) * 100.0 if valid_test_mape_count > 0 else 0.0
+        acc_wape = (test_wape / valid_test_abs_target_sum) * 100.0 if valid_test_abs_target_sum > 0 else float("nan")
         
         eff_test_time = round(time.time() - test_start, 4)
         comm_params = sum(p.numel() for p in model.parameters())
         
-        return best_epoch + 1, acc_mae, acc_rmse, acc_mape, total_train_time, (total_val_time / max(actual_epochs, 1)), eff_test_time, comm_params, actual_epochs
+        return (best_epoch + 1, acc_mae, acc_rmse, acc_wape, total_train_time, (total_val_time / max(actual_epochs, 1)), eff_test_time, comm_params, actual_epochs, test_wape * 100.0, valid_test_abs_target_sum)

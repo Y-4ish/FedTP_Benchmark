@@ -1,3 +1,4 @@
+from lib.lr_trials import record_validation
 import copy
 import math
 import time
@@ -8,6 +9,7 @@ import torch
 from torch.utils.data import DataLoader
 from torch.utils.data._utils.collate import default_collate
 
+from lib.gradient_clipping import enable_p90_gradient_clipping
 from lib.utils import align_prediction_and_target, extract_ctx_data, unpack_spatiotemporal_batch
 from privacy.protection import l2_norm
 from privacy.runtime_protection import protected_arbiter_put
@@ -19,6 +21,7 @@ from privacy.attack_trace import (
     capture_he_sa_server_aggregate_hidden_term,
     capture_revised_quantized_prediction,
 )
+from lib.wape import sum_abs
 
 
 def _stream_to_device(tensor, args):
@@ -133,9 +136,9 @@ def _eval_loader_real(model, loader, scaler, args):
     model.eval()
     total_abs = 0.0
     total_sq = 0.0
-    total_mape = 0.0
+    total_wape = 0.0
     total_elements = 0
-    total_mape_elements = 0
+    total_abs_target_sum = 0
     with torch.no_grad():
         for batch in loader:
             x, y = unpack_spatiotemporal_batch(batch)
@@ -151,26 +154,23 @@ def _eval_loader_real(model, loader, scaler, args):
             total_sq += float((diff ** 2).sum())
             total_elements += int(y_real.size)
 
-            mask = y_real > 0.5
-            valid = int(mask.sum())
-            if valid > 0:
-                total_mape += float((np.abs(diff[mask]) / y_real[mask]).sum() * 100.0)
-                total_mape_elements += valid
+            total_wape += sum_abs(diff) * 100.0
+            total_abs_target_sum += sum_abs(y_real)
 
     mae = total_abs / max(total_elements, 1)
     mse = total_sq / max(total_elements, 1)
     rmse = math.sqrt(mse)
-    mape = total_mape / max(total_mape_elements, 1) if total_mape_elements > 0 else 0.0
+    wape = total_wape / total_abs_target_sum if total_abs_target_sum > 0 else float("nan")
     return {
         "mae": mae,
         "mse": mse,
         "rmse": rmse,
-        "mape": mape,
+        "wape": wape,
         "elements": total_elements,
         "abs_error_sum": total_abs,
         "sq_error_sum": total_sq,
-        "mape_error_sum": total_mape,
-        "mape_elements": total_mape_elements,
+        "wape_numerator": total_wape,
+        "abs_target_sum": total_abs_target_sum,
     }
 
 
@@ -242,6 +242,8 @@ def _score_lr_candidate(model, state_dict, loss_func, recent_batches, candidate_
     shadow.load_state_dict(state_dict)
     shadow = shadow.to(args.device)
     optimizer = torch.optim.Adam(shadow.parameters(), lr=float(candidate_lr))
+    if getattr(args, "federated_p90_gradient_clipping", False):
+        enable_p90_gradient_clipping(optimizer)
 
     kfold = max(2, min(int(getattr(args, "tdlr_bayes_kfold", 3)), len(recent_batches)))
     fold_scores = []
@@ -524,13 +526,16 @@ def train_tdlr_sedlr_task(ctx, args, setting=None):
             v_hosts = ctx.hosts.get(f"tdlr_val_{round_idx}")
             v_hosts = v_hosts if isinstance(v_hosts, list) else [v_hosts]
             all_val = [v_guest] + v_hosts
-            val_abs = sum(float(item["val_abs_sum"]) for item in all_val)
             val_sq = sum(float(item["val_sq_sum"]) for item in all_val)
             val_elements = sum(int(item["val_elements"]) for item in all_val)
-            val_mae = val_abs / max(val_elements, 1)
+            val_mae = sum(
+                float(item["val_abs_sum"]) / max(int(item["val_elements"]), 1)
+                for item in all_val
+            ) / len(all_val)
             val_rmse = math.sqrt(val_sq / max(val_elements, 1))
 
             improved = val_mae < (best_val_mae - min_delta)
+            record_validation(round_idx + 1, [item["val_abs_sum"] / max(int(item["val_elements"]), 1) for item in all_val])
             if improved:
                 best_val_mae = val_mae
                 best_round = round_idx
@@ -801,14 +806,14 @@ def train_tdlr_sedlr_task(ctx, args, setting=None):
         model.load_state_dict(global_weights, strict=(args.protection not in ("dp", "he")))
 
         val_start = time.time()
-        _, _, _, val_abs_sum, val_sq_sum, val_elements = _eval_loader_normalized(model, val_loader, args)
+        val_metrics = _eval_loader_real(model, val_loader, scaler, args)
         total_val_time += time.time() - val_start
         ctx.arbiter.put(
             f"tdlr_val_{round_idx}",
             {
-                "val_abs_sum": val_abs_sum,
-                "val_sq_sum": val_sq_sum,
-                "val_elements": val_elements,
+                "val_abs_sum": val_metrics["abs_error_sum"],
+                "val_sq_sum": val_metrics["sq_error_sum"],
+                "val_elements": val_metrics["elements"],
             },
         )
 
@@ -855,12 +860,12 @@ def train_tdlr_sedlr_task(ctx, args, setting=None):
         best_round,
         test_metrics["mae"],
         test_metrics["rmse"],
-        test_metrics["mape"],
+        test_metrics["wape"],
         test_metrics["elements"],
         test_metrics["abs_error_sum"],
         test_metrics["sq_error_sum"],
-        test_metrics["mape_error_sum"],
-        test_metrics["mape_elements"],
+        test_metrics["wape_numerator"],
+        test_metrics["abs_target_sum"],
         total_train_time,
         total_val_time / max(actual_rounds, 1),
         eff_test_time,

@@ -8,6 +8,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
+from lib.utils import raw_absolute_error_sum
 from lib.utils import (
     EarlyStopSignal,
     ExplicitEarlyStopper,
@@ -214,6 +215,7 @@ def train_fedavg_dp_task(ctx, args, get_setting_func):
                 model.eval()
                 validation_started = time.perf_counter()
                 absolute_error = squared_error = 0.0
+                val_abs_raw = 0.0
                 element_count = 0
                 with torch.no_grad():
                     for batch in val_loader:
@@ -222,9 +224,11 @@ def train_fedavg_dp_task(ctx, args, get_setting_func):
                         prediction, y = _prediction_and_target(model, x, y)
                         diff = prediction - y
                         absolute_error += float(diff.abs().sum().item())
+                        val_abs_raw += raw_absolute_error_sum(prediction, y, scaler)
                         squared_error += float(diff.square().sum().item())
                         element_count += int(y.numel())
                 norm_mae = absolute_error / max(element_count, 1)
+                val_mae_raw = val_abs_raw / max(element_count, 1)
                 norm_rmse = math.sqrt(squared_error / max(element_count, 1))
                 total_val_time += time.perf_counter() - validation_started
                 print(
@@ -233,7 +237,7 @@ def train_fedavg_dp_task(ctx, args, get_setting_func):
                     flush=True,
                 )
                 actual_epochs = epoch + 1
-                is_best, should_stop = stopper.check_and_sync(norm_mae)
+                is_best, should_stop = stopper.check_and_sync(val_mae_raw)
                 if is_best:
                     best_norm_mae = norm_mae
                     best_epoch = epoch
@@ -310,12 +314,12 @@ def train_fedavg_dp_task(ctx, args, get_setting_func):
     )
     mae = test_metrics["mae"]
     rmse = test_metrics["rmse"]
-    mape = test_metrics["mape"]
+    wape = test_metrics["wape"]
     elements = test_metrics["elements"]
     abs_sum = test_metrics["abs_sum"]
     sq_sum = test_metrics["sq_sum"]
-    mape_sum = test_metrics["mape_sum"]
-    mape_elements = test_metrics["mape_elements"]
+    wape_sum = test_metrics["wape_sum"]
+    abs_target_sum = test_metrics["abs_target_sum"]
     # For HE this value is actual bytes observed by this client (ciphertext
     # upload plus plaintext global-model download), rather than a proxy based
     # on parameter count.  The caller branches on protection when logging it.
@@ -332,10 +336,10 @@ def train_fedavg_dp_task(ctx, args, get_setting_func):
     except Exception as exc:
         print(f"[{label}-DP] rank={ctx.rank} FLOPs unavailable: {exc}", flush=True)
     return (
-        best_epoch, mae, rmse, mape,
+        best_epoch, mae, rmse, wape,
         total_train_time, total_val_time / max(actual_epochs, 1), test_time,
         comm_params, actual_epochs, flops,
-        elements, abs_sum, sq_sum, mape_sum, mape_elements,
+        elements, abs_sum, sq_sum, wape_sum, abs_target_sum,
     )
 
 

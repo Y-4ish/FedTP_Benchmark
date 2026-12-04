@@ -1,3 +1,5 @@
+from lib.lr_trials import validation_trial
+from pathlib import Path
 from typing import Literal
 import os
 import numpy as np
@@ -11,13 +13,37 @@ from lib.normalization import MinMax01Scaler, MinMax11Scaler, StandardScaler
 from lib.get_adjacent_matrix import get_normalized_matrix
 from data.dataset import UnifiedTrafficDataset 
 
+def load_road_distances(path, dataset_name):
+    """Read road edges with endpoints in the observation array's node order."""
+    distances = pd.read_csv(path)
+    if dataset_name != "PeMS03":
+        return distances
+
+    sensor_path = Path(path).with_name("PEMS03.txt")
+    sensor_ids = [int(value) for value in sensor_path.read_text().split()]
+    if len(sensor_ids) != 358 or len(set(sensor_ids)) != len(sensor_ids):
+        raise ValueError(f"{sensor_path}: expected 358 distinct PeMS03 sensor IDs")
+    if not {"from", "to"}.issubset(distances.columns):
+        raise ValueError(f"{path}: expected from/to columns for PeMS03 road edges")
+
+    column_by_id = {sensor_id: column for column, sensor_id in enumerate(sensor_ids)}
+    for endpoint in ("from", "to"):
+        ids = distances[endpoint]
+        columns = ids.map(column_by_id)
+        if columns.isna().any():
+            unknown = ids[columns.isna()].unique().tolist()
+            raise ValueError(f"{path}: PeMS03 {endpoint} IDs missing from {sensor_path}: {unknown}")
+        distances[endpoint] = columns.astype(int)
+    return distances
+
+
 def _build_compact_edge_index_from_distance(dist_df, num_nodes, dataset_name):
     """
     将 distance.csv 中的 from/to 统一转成 0..N-1 的紧凑节点编号。
 
     适配三类情况：
     1. PeMS04 / PeMS08：from/to 已经是 0..N-1，直接使用；
-    2. PeMS03：from/to 是原始 sensor id，需要映射到 0..N-1；
+    2. PeMS03: load_road_distances maps sensor IDs before this function;
     3. PeMSD7：通常也是 0..N-1，直接使用。
     """
     required_cols = {"from", "to"}
@@ -33,6 +59,11 @@ def _build_compact_edge_index_from_distance(dist_df, num_nodes, dataset_name):
     unique_ids = sorted(set(src_raw) | set(dst_raw))
 
     # 情况一：已经是 0..N-1 编号，例如 PeMS04 / PeMS08 / PeMSD7
+    if dataset_name == "PeMS03":
+        if num_nodes != 358 or any(not 0 <= node < num_nodes for node in unique_ids):
+            raise ValueError("PeMS03 requires 358 data columns and mapped road endpoints")
+        return torch.tensor([src_raw, dst_raw], dtype=torch.long)
+
     if unique_ids == list(range(num_nodes)):
         edge_index = torch.tensor([src_raw, dst_raw], dtype=torch.long)
         print(
@@ -112,7 +143,7 @@ def read_st_dataset_file(dataset, feature_type, selected_nodes=None):
         data = np.load(data_path)
         data = data['data']
         data = data[:, :, feature_index]
-        dist = pd.read_csv(dist_path)
+        dist = load_road_distances(dist_path, dataset)
         edge_index = _build_compact_edge_index_from_distance(
             dist_df=dist,
             num_nodes=data.shape[1],
@@ -451,44 +482,56 @@ def load_dataset(
             "because node/column-wise scalers have full-graph shapes."
         )
 
-    full_graph_scaler = None
+    data, edge_index = read_st_dataset_file(dataset_name, feature_type, selected_nodes)
+
+    def make_windows(series):
+        X, Y = Add_Window_Horizon(series, T_in, T_out)
+        return X.transpose(0, 2, 1, 3), Y.transpose(0, 2, 1, 3)
+
+    is_pems = dataset_name in {"PeMS03", "PeMS04", "PeMS08", "PeMSD7"}
+    if is_pems:
+        train_end = int(len(data) * train_ratio)
+        # Keep decimal ratios such as 0.7 + 0.1 on their intended boundary.
+        val_end = int(len(data) * round(train_ratio + val_ratio, 15))
+        train_series = data[:train_end]
+        val_series = data[train_end:val_end]
+        test_series = val_series if validation_trial() else data[val_end:]
+        for split_name, series in (
+            ("train", train_series), ("validation", val_series), ("test", test_series)
+        ):
+            if len(series) < T_in + T_out:
+                raise ValueError(
+                    f"{dataset_name} {split_name} split has {len(series)} time steps, "
+                    f"but at least {T_in + T_out} are needed for a complete window."
+                )
+        x_tra_raw, y_tra_raw = make_windows(train_series)
+        x_val_raw, y_val_raw = make_windows(val_series)
+        x_test_raw, y_test_raw = make_windows(test_series)
+    else:
+        X, Y = make_windows(data)
+        x_tra_raw, y_tra_raw, x_val_raw, y_val_raw, x_test_raw, y_test_raw = split_data_by_time(
+            X, Y, train_ratio, val_ratio, test_ratio
+        )
+
+    if validation_trial():
+        x_test_raw, y_test_raw = x_val_raw, y_val_raw
+
+    fit_x, fit_y = x_tra_raw, y_tra_raw
     if use_full_graph_scaler:
         full_data, _ = read_st_dataset_file(dataset_name, feature_type, selected_nodes=None)
-        full_X, full_Y = Add_Window_Horizon(full_data, T_in, T_out)
-        full_X = full_X.transpose(0, 2, 1, 3)
-        full_Y = full_Y.transpose(0, 2, 1, 3)
-        full_x_tra_raw, full_y_tra_raw, _, _, _, _ = split_data_by_time(
-            full_X, full_Y, train_ratio, val_ratio, test_ratio
-        )
-        full_train_fit_data = np.concatenate([full_x_tra_raw, full_y_tra_raw], axis=2)
-        full_graph_scaler = build_scaler_from_train(
-            full_train_fit_data,
-            normalizer,
-            column_wise=False,
-            norm_scope=norm_scope,
-        )
+        if is_pems:
+            fit_x, fit_y = make_windows(full_data[:train_end])
+        else:
+            full_X, full_Y = make_windows(full_data)
+            fit_x, fit_y, _, _, _, _ = split_data_by_time(
+                full_X, full_Y, train_ratio, val_ratio, test_ratio
+            )
         print(
             f"Fit {normalizer} scaler on FULL graph training split; "
             f"apply to selected_nodes={len(selected_nodes)}"
         )
-    # 1. 加载原始时空数据: (T, N, 1)
-    data, edge_index = read_st_dataset_file(dataset_name, feature_type, selected_nodes)
-
-    # 2. 先在原始数据上构造滑动窗口
-    X, Y = Add_Window_Horizon(data, T_in, T_out)
-    X = X.transpose(0, 2, 1, 3)  # -> (Samples, N, T_in, 1)
-    Y = Y.transpose(0, 2, 1, 3)  # -> (Samples, N, T_out, 1)
-
-    # 3. 严格按时间切分原始窗口
-    x_tra_raw, y_tra_raw, x_val_raw, y_val_raw, x_test_raw, y_test_raw = split_data_by_time(
-        X, Y, train_ratio, val_ratio, test_ratio
-    )
-
-    # 4. 只用训练集拟合 scaler，避免数据泄漏
-    #    用训练集的输入和标签共同拟合，保证训练阶段涉及到的数值范围都被覆盖
-    train_fit_data = np.concatenate([x_tra_raw, y_tra_raw], axis=2)
-    scaler = full_graph_scaler or build_scaler_from_train(
-        train_fit_data,
+    scaler = build_scaler_from_train(
+        np.concatenate([fit_x, fit_y], axis=2),
         normalizer,
         column_wise=False,
         norm_scope=norm_scope,
@@ -502,8 +545,6 @@ def load_dataset(
     x_test = apply_scaler(x_test_raw, scaler)
     y_test = apply_scaler(y_test_raw, scaler)
 
-    # 6. 同样把整段时序用训练集 scaler 变换，供 A_norm 使用
-    data_scaled = apply_scaler_to_raw_series(data, scaler)
 
     print(f'Train Data: {x_tra.shape}, {y_tra.shape}')
     print(f'Val Data:   {x_val.shape}, {y_val.shape}')
@@ -516,7 +557,9 @@ def load_dataset(
 
     # 8. 返回
     if not return_edge_index:
-        A_norm = get_normalized_matrix(data_scaled.transpose(1, 0, 2))
+        graph_series = train_series if is_pems else data
+        graph_data = apply_scaler_to_raw_series(graph_series, scaler)
+        A_norm = get_normalized_matrix(graph_data.transpose(1, 0, 2))
         A_norm = torch.FloatTensor(A_norm).to(device)
         return train_data, val_data, test_data, A_norm, scaler
     else:
@@ -555,7 +598,7 @@ def load_grid_dataset_for_fedstn(dataset_name, t_in, t_out, device, selected_nod
     # 传入 model_name
     train_set = UnifiedTrafficDataset(city=dataset_name, split="train", len_c=t_in, t_out=t_out, view_type="graph", selected_nodes=selected_nodes, model_name=model_name)
     val_set = UnifiedTrafficDataset(city=dataset_name, split="val", len_c=t_in, t_out=t_out, view_type="graph", selected_nodes=selected_nodes, model_name=model_name)
-    test_set = UnifiedTrafficDataset(city=dataset_name, split="test", len_c=t_in, t_out=t_out, view_type="graph", selected_nodes=selected_nodes, model_name=model_name)
+    test_set = val_set if validation_trial() else UnifiedTrafficDataset(city=dataset_name, split="test", len_c=t_in, t_out=t_out, view_type="graph", selected_nodes=selected_nodes, model_name=model_name)
     
     # 2. 从 train_set 中提取图的 4-邻接矩阵，并转为 edge_index
     adj_matrix = torch.tensor(train_set.adj, dtype=torch.float32)
@@ -601,7 +644,7 @@ def build_fedstg_static_adj(dataset_name, num_nodes, sigma=0.0, kappa=0.0, proje
         print(f"[FedSTG] 警告: 未找到 {dist_path}，使用单位阵退化处理。")
         return torch.eye(num_nodes)
 
-    df = pd.read_csv(dist_path)
+    df = load_road_distances(dist_path, dataset_name)
     dist_col = 'cost' if 'cost' in df.columns else 'weight'
     valid_dists = df[dist_col].values
     is_affinity = bool(len(valid_dists) and np.nanmin(valid_dists) >= 0 and np.nanmax(valid_dists) <= 1)

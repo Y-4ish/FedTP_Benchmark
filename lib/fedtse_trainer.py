@@ -1,9 +1,11 @@
+from lib.lr_trials import record_validation
 import time
 import copy
 import math
 import torch
 import numpy as np
 from torch.utils.data import DataLoader
+from lib.utils import raw_absolute_error_sum
 from lib.utils import (
     evaluate_client_model,
     ExplicitEarlyStopper,
@@ -15,6 +17,7 @@ from lib.utils import (
 from privacy.protection import l2_norm
 from privacy.runtime_protection import protected_arbiter_put
 from privacy.attack_trace import capture_he_sa_aggregate, capture_he_sa_arbiter_insider, capture_he_sa_server_aggregate_hidden_term
+from lib.wape import sum_abs
 
 
 def _fedtse_to_device(tensor, args):
@@ -299,6 +302,7 @@ def train_fedtse_task(ctx, args, setting):
                 model.eval()
                 val_start = time.time()
                 val_mae, val_rmse, val_elements = 0.0, 0.0, 0
+                val_abs_raw = 0.0
                 with torch.no_grad():
                     for i, batch in enumerate(val_loader):
                         if i >= STEPS_VAL: break
@@ -309,20 +313,22 @@ def train_fedtse_task(ctx, args, setting):
 
                         y_cpu, pred_cpu = y.cpu().numpy(), pred.cpu().numpy()
                         val_mae += np.sum(np.abs(y_cpu - pred_cpu))
+                        val_abs_raw += raw_absolute_error_sum(pred_cpu, y_cpu, scaler)
                         val_rmse += np.sum((y_cpu - pred_cpu)**2)
                         val_elements += y.numel()
 
                 norm_mae = val_mae / val_elements
+                val_mae_raw = val_abs_raw / max(val_elements, 1)
                 total_val_time += (time.time() - val_start)
                 print(f"   ---> [验证(归一化)] Client {ctx.rank} Epoch {epoch} | Norm MAE: {norm_mae:.4f}")
 
                 
                 actual_epochs = epoch + 1
                 if node_mode:
-                    ctx.arbiter.put(f"fedtse_val_{epoch}", float(norm_mae))
+                    ctx.arbiter.put(f"fedtse_val_{epoch}", float(val_mae_raw))
                     is_best, should_stop = ctx.arbiter.get(f"fedtse_stop_{epoch}")
                 else:
-                    is_best, should_stop = stopper.check_and_sync(norm_mae)
+                    is_best, should_stop = stopper.check_and_sync(val_mae_raw)
                     ctx.arbiter.put(f"fedtse_stop_{epoch}", should_stop)
                 if is_best:
                     best_norm_mae, best_epoch = norm_mae, epoch
@@ -419,14 +425,15 @@ def train_fedtse_task(ctx, args, setting):
                 if node_mode:
                     val_tag = f"fedtse_val_{epoch}"
                     losses = [ctx.guest.get(val_tag)] + ctx.hosts.get(val_tag)
-                    avg_loss = float(np.mean(losses))
-                    is_best = avg_loss < validation_best - 1e-4
+                    client_mae_raw = float(np.mean(losses))
+                    record_validation(epoch + 1, losses)
+                    is_best = client_mae_raw < validation_best - 1e-4
                     if is_best:
-                        validation_best, validation_stale = avg_loss, 0
+                        validation_best, validation_stale = client_mae_raw, 0
                     else:
                         validation_stale += 1
                     stop = validation_stale >= 50
-                    print(f"[FedTSE Node Clients] epoch={epoch + 1} val_mae={avg_loss:.6f} "
+                    print(f"[FedTSE Node Clients] epoch={epoch + 1} client_mae_raw={client_mae_raw:.6f} "
                           f"patience={validation_stale}/50", flush=True)
                     ctx.guest.put(f"fedtse_stop_{epoch}", (is_best, stop))
                     ctx.hosts.put(f"fedtse_stop_{epoch}", (is_best, stop))
@@ -451,9 +458,9 @@ def train_fedtse_task(ctx, args, setting):
         test_start = time.time()
         total_abs_error_sum = 0.0
         total_sq_error_sum = 0.0
-        total_mape_error_sum = 0.0
+        total_wape_numerator = 0.0
         total_elements = 0
-        total_mape_elements = 0
+        total_abs_target_sum = 0
 
         with torch.no_grad():
             for batch in test_loader:
@@ -470,16 +477,13 @@ def train_fedtse_task(ctx, args, setting):
                 total_sq_error_sum += float(np.sum(diff ** 2))
                 total_elements += int(y_real.size)
 
-                mask = y_real > 0.5
-                valid_mape = int(np.sum(mask))
-                if valid_mape > 0:
-                    total_mape_error_sum += float(np.sum(np.abs(diff[mask]) / y_real[mask]) * 100.0)
-                    total_mape_elements += valid_mape
+                total_wape_numerator += sum_abs(diff) * 100.0
+                total_abs_target_sum += sum_abs(y_real)
 
         acc_mae = total_abs_error_sum / max(total_elements, 1)
         acc_mse = total_sq_error_sum / max(total_elements, 1)
         acc_rmse = math.sqrt(acc_mse)
-        acc_mape = total_mape_error_sum / max(total_mape_elements, 1) if total_mape_elements > 0 else 0.0
+        acc_wape = total_wape_numerator / total_abs_target_sum if total_abs_target_sum > 0 else float("nan")
         eff_test_time = time.time() - test_start
         
         # 【要求 1 & 4 满足】严格统一通信量口径：按真实轮数与实际收发频次核算
@@ -508,8 +512,8 @@ def train_fedtse_task(ctx, args, setting):
 
         # 【要求 3 满足】严格返回 Test 集物理指标和实际资源消耗
         return (
-                best_epoch, acc_mae, acc_rmse, acc_mape,
-                total_elements, total_abs_error_sum, total_sq_error_sum, total_mape_error_sum, total_mape_elements,
+                best_epoch, acc_mae, acc_rmse, acc_wape,
+                total_elements, total_abs_error_sum, total_sq_error_sum, total_wape_numerator, total_abs_target_sum,
                 total_train_time, total_val_time / max(actual_epochs, 1), eff_test_time,
                 eff_comm_mb, actual_epochs, eff_flops
         )

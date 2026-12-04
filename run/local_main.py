@@ -35,20 +35,20 @@ def _fedmssa_only_request(opts):
 def _aggregate_fedmssa_metrics(metrics_list):
     total_abs = sum(float(metrics["abs_error_sum"]) for metrics in metrics_list)
     total_sq = sum(float(metrics["sq_error_sum"]) for metrics in metrics_list)
-    total_mape = sum(float(metrics["mape_error_sum"]) for metrics in metrics_list)
+    total_wape = sum(float(metrics["wape_numerator"]) for metrics in metrics_list)
     total_elements = sum(int(metrics["elements"]) for metrics in metrics_list)
-    total_mape_elements = sum(int(metrics["mape_elements"]) for metrics in metrics_list)
+    total_abs_target_sum = sum(float(metrics["abs_target_sum"]) for metrics in metrics_list)
     mse = total_sq / max(total_elements, 1)
     return {
         "mae": total_abs / max(total_elements, 1),
         "mse": mse,
         "rmse": mse ** 0.5,
-        "mape": total_mape / max(total_mape_elements, 1) if total_mape_elements else 0.0,
+        "wape": total_wape / total_abs_target_sum if total_abs_target_sum else float("nan"),
         "elements": total_elements,
         "abs_error_sum": total_abs,
         "sq_error_sum": total_sq,
-        "mape_error_sum": total_mape,
-        "mape_elements": total_mape_elements,
+        "wape_numerator": total_wape,
+        "abs_target_sum": total_abs_target_sum,
     }
 
 

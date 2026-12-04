@@ -9,6 +9,7 @@ import copy
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 from lib.fed4tp_utils import slice_data_for_twt
+from lib.utils import raw_absolute_error_sum
 from lib.utils import (
     evaluate_client_model, ExplicitEarlyStopper, EarlyStopSignal,
     synchronize_cuda_for_timing,
@@ -18,6 +19,7 @@ from privacy.runtime_protection import (
     protected_arbiter_put, record_he_ttp_downlink, unprotect_he_ttp_payload,
 )
 from privacy.attack_trace import capture_he_ttp_insider_upper_bound
+from lib.wape import sum_abs
 
 try:
     from sklearn.cluster import KMeans
@@ -420,9 +422,10 @@ def train_fed4tp_task(ctx, args, setting=None):
                     # --- 7. 验证集评估与标准 HF 日志输出 ---
                     val_start = _time.time()
                     model.eval()
-                    val_loss, val_mae, val_rmse, val_mape = 0.0, 0.0, 0.0, 0.0
+                    val_loss, val_mae, val_rmse, val_wape = 0.0, 0.0, 0.0, 0.0
+                    val_abs_raw = 0.0
                     total_val_elements = 0
-                    valid_val_mape_count = 0
+                    valid_val_abs_target_sum = 0
                     
                     with torch.no_grad():
                         for x_val, y_val in val_loader:
@@ -441,22 +444,22 @@ def train_fed4tp_task(ctx, args, setting=None):
                             y_cpu = y_val.cpu().numpy()
                             pred_cpu = pred_val.cpu().numpy()
                             val_mae += np.sum(np.abs(y_cpu - pred_cpu))
+                            val_abs_raw += raw_absolute_error_sum(pred_cpu, y_cpu, scaler)
                             val_rmse += np.sum((y_cpu - pred_cpu) ** 2)
                             total_val_elements += y_val.numel()
 
-                            # 计算反归一化 MAPE (*100 转换为百分比格式)
+                            # 计算反归一化 WAPE (*100 转换为百分比格式)
                             y_real = scaler.inverse_transform(y_val).cpu().numpy()
                             pred_real = scaler.inverse_transform(pred_val).cpu().numpy()
-                            mask = y_real > 0.5
-                            if np.sum(mask) > 0:
-                                val_mape += np.sum(np.abs(y_real[mask] - pred_real[mask]) / y_real[mask]) * 100.0
-                                valid_val_mape_count += np.sum(mask)
+                            val_wape += sum_abs(y_real - pred_real) * 100.0
+                            valid_val_abs_target_sum += sum_abs(y_real)
 
                     # 结算各指标
                     norm_val_mae = val_mae / total_val_elements
+                    val_mae_raw = val_abs_raw / max(total_val_elements, 1)
                     norm_val_rmse = math.sqrt(val_rmse / total_val_elements)
                     norm_val_mse = norm_val_rmse ** 2
-                    final_val_mape = (val_mape / valid_val_mape_count) if valid_val_mape_count > 0 else 0.0
+                    final_val_wape = (val_wape / valid_val_abs_target_sum) if valid_val_abs_target_sum > 0 else float("nan")
                     
                     total_val_time += (_time.time() - val_start)
                     
@@ -465,7 +468,7 @@ def train_fed4tp_task(ctx, args, setting=None):
                         'eval_mae': float(norm_val_mae),
                         'eval_rmse': float(norm_val_rmse),
                         'eval_mse': float(norm_val_mse),
-                        'eval_mape': float(final_val_mape),
+                        'eval_wape': float(final_val_wape),
                         'epoch': float(global_epoch_counter)
                     }
                     print(str(eval_log))
@@ -473,7 +476,7 @@ def train_fed4tp_task(ctx, args, setting=None):
                     # 使用归一化的 MAE 记录最优权重 (防抖动)
 
                     # --- 8. 早停检测 ---
-                    is_best, should_stop = stopper.check_and_sync(float(norm_val_mae))
+                    is_best, should_stop = stopper.check_and_sync(val_mae_raw)
                     if is_best:
                         best_norm_mae, best_global_epoch = norm_val_mae, global_epoch_counter
                         best_model_wts = copy.deepcopy(model.state_dict())
@@ -495,8 +498,8 @@ def train_fed4tp_task(ctx, args, setting=None):
         synchronize_cuda_for_timing(args.device)
         test_start = _time.perf_counter()
         model.eval()
-        test_mae, test_rmse, test_mape = 0.0, 0.0, 0.0
-        test_elements, valid_mape_count = 0, 0
+        test_mae, test_rmse, test_wape = 0.0, 0.0, 0.0
+        test_elements, valid_abs_target_sum = 0, 0
         test_batches = 0
         
         with torch.no_grad():
@@ -516,14 +519,12 @@ def train_fed4tp_task(ctx, args, setting=None):
                 test_rmse += np.sum((y_real - pred_real) ** 2)
                 test_elements += y_real.size
                 
-                mask = y_real > 0.5
-                if np.sum(mask) > 0:
-                    test_mape += np.sum(np.abs(y_real[mask] - pred_real[mask]) / y_real[mask])
-                    valid_mape_count += np.sum(mask)
+                test_wape += sum_abs(y_real - pred_real)
+                valid_abs_target_sum += sum_abs(y_real)
 
         acc_mae = test_mae / test_elements
         acc_rmse = math.sqrt(test_rmse / test_elements)
-        acc_mape = (test_mape / valid_mape_count) * 100.0 if valid_mape_count > 0 else 0.0
+        acc_wape = (test_wape / valid_abs_target_sum) * 100.0 if valid_abs_target_sum > 0 else float("nan")
         synchronize_cuda_for_timing(args.device)
         eff_test_time = round(_time.perf_counter() - test_start, 4)
         print(
@@ -543,5 +544,5 @@ def train_fed4tp_task(ctx, args, setting=None):
         
         eff_val_time_per_epoch = round(total_val_time / max(global_epoch_counter, 1), 4)
         
-        return (best_global_epoch + 1, round(acc_mae, 4), round(acc_rmse, 4), round(acc_mape, 4), 
-                round(total_train_time, 2), eff_val_time_per_epoch, eff_test_time, comm_params, global_epoch_counter, eff_flops)
+        return (best_global_epoch + 1, round(acc_mae, 4), round(acc_rmse, 4), round(acc_wape, 4), 
+                round(total_train_time, 2), eff_val_time_per_epoch, eff_test_time, comm_params, global_epoch_counter, eff_flops, test_wape * 100.0, valid_abs_target_sum)

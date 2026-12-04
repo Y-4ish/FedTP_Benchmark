@@ -9,6 +9,7 @@ import csv
 import json
 import math
 import os
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Dict, Iterable, List, Sequence, Tuple
@@ -23,9 +24,6 @@ from lib.grid_partition import grid_hw_for_dataset, grid_rectangular_split
 
 
 SUPPORTED_DATASETS = {"PeMS04": 307, "TaxiBJ": 1024}
-# The PeMS04 scalability study uses these client counts.  TaxiBJ remains a
-# four-client grid experiment because its fixed artifacts were designed for
-# that setting.
 SUPPORTED_CLIENT_COUNTS = {"PeMS04": {2, 4, 8, 16, 32}, "TaxiBJ": {4, 32}}
 STRATEGIES = {"metis", "grid", "louvain", "geographic", "sensorid"}
 
@@ -46,7 +44,7 @@ def resolve_strategy(dataset_name: str, strategy: str | None, num_clients: int =
     return value
 
 
-def _validate_dataset_and_strategy(dataset_name: str, strategy: str, num_clients: int) -> int:
+def validate_partition_configuration(dataset_name: str, strategy: str, num_clients: int) -> int:
     if dataset_name not in SUPPORTED_DATASETS:
         raise ValueError(
             "partition_strategy is currently supported only for PeMS04 and TaxiBJ; "
@@ -308,11 +306,18 @@ def _geographic_partition(
         except Exception as exc:
             raise RuntimeError("Could not derive PeMS04 road-distance spatial embedding.") from exc
     labels = KMeans(n_clusters=num_clients, random_state=seed, n_init=20).fit_predict(coordinates)
-    return _canonical(
-        [[node for node, label in enumerate(labels) if label == client] for client in range(num_clients)],
-        num_nodes,
-        num_clients,
-    )
+    buckets: Dict[int, set[int]] = defaultdict(set)
+    for node, label in enumerate(labels):
+        buckets[int(label)].add(node)
+    groups = [buckets[label] for label in sorted(buckets)]
+    # Repeated coordinates can leave KMeans with fewer distinct clusters.
+    # Split the largest populated group until every client owns nodes.
+    while len(groups) < num_clients:
+        largest = max(range(len(groups)), key=lambda i: (len(groups[i]), -min(groups[i])))
+        left, right = _split_group(graph, groups[largest], seed + len(groups))
+        groups[largest] = left
+        groups.append(right)
+    return _canonical(groups, num_nodes, num_clients)
 
 
 def _fixed_metis_partition(num_clients: int, graph: nx.Graph | None = None, seed: int = 42) -> List[List[int]]:
@@ -363,7 +368,7 @@ def build_partition(
 ) -> Tuple[List[List[int]], Dict[str, object]]:
     """Build one validated, deterministic partition and its audit metadata."""
     selected = resolve_strategy(dataset_name, strategy, num_clients)
-    num_nodes = _validate_dataset_and_strategy(dataset_name, selected, num_clients)
+    num_nodes = validate_partition_configuration(dataset_name, selected, num_clients)
     root = _project_root(project_root)
     graph = None
     if selected == "metis":
@@ -418,9 +423,31 @@ def build_partition(
     return groups, metadata
 
 
+def _write_partition_file(path, write, *, overwrite):
+    """Publish a complete artifact so concurrent readers cannot see partial writes."""
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", newline="", dir=path.parent, delete=False
+    ) as handle:
+        temporary = Path(handle.name)
+        try:
+            write(handle)
+            handle.close()
+            temporary.chmod((path.stat().st_mode & 0o777) if path.exists() else 0o644)
+            if overwrite:
+                os.replace(temporary, path)
+            else:
+                try:
+                    os.link(temporary, path)
+                except FileExistsError:
+                    pass
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def write_partition_artifacts(
     metadata: Dict[str, object], project_root: str | os.PathLike | None = None,
     train_ratio: float = 0.7, val_ratio: float = 0.1, test_ratio: float = 0.2, t_in: int = 12, t_out: int = 3,
+    *, overwrite: bool = True,
 ) -> Tuple[Path, Path]:
     root = _project_root(project_root)
     strategy = str(metadata["strategy"])
@@ -431,13 +458,19 @@ def write_partition_artifacts(
     payload.update({"train_ratio": train_ratio, "val_ratio": val_ratio, "test_ratio": test_ratio, "t_in": t_in, "t_out": t_out})
     json_path = output_dir / f"{stem}.json"
     csv_path = output_dir / f"{stem}_nodes.csv"
-    with json_path.open("w", encoding="utf-8") as handle:
-        json.dump(payload, handle, ensure_ascii=False, indent=2)
-    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+    def write_nodes(handle):
         writer = csv.writer(handle)
         writer.writerow(["client_id", "node_id"])
         for client, group in enumerate(metadata["nodes_per"]):
             writer.writerows((client, node) for node in group)
+
+    if overwrite or not json_path.exists():
+        _write_partition_file(
+            json_path, lambda handle: json.dump(payload, handle, ensure_ascii=False, indent=2),
+            overwrite=overwrite,
+        )
+    if overwrite or not csv_path.exists():
+        _write_partition_file(csv_path, write_nodes, overwrite=overwrite)
     return json_path, csv_path
 
 
@@ -450,7 +483,7 @@ def load_partition_artifact(
 ) -> Tuple[List[List[int]], Dict[str, object]]:
     """Load a previously audited partition instead of recomputing it for training."""
     selected = resolve_strategy(dataset_name, strategy, num_clients)
-    num_nodes = _validate_dataset_and_strategy(dataset_name, selected, num_clients)
+    num_nodes = validate_partition_configuration(dataset_name, selected, num_clients)
     root = _project_root(project_root)
     stem = f"{dataset_name}_flow_{num_clients}clients_seed{seed}"
     json_path = root / "partition" / selected / f"{stem}.json"
