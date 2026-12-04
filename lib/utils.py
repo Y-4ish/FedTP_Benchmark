@@ -1,4 +1,4 @@
-from lib.lr_trials import record_validation, trial_directory
+from lib.lr_trials import experiment_directory, record_validation
 import torch
 import random
 import numpy as np
@@ -411,7 +411,7 @@ class ExplicitEarlyStopper:
         
         current_dir = os.path.dirname(os.path.abspath(__file__))
         project_root = os.path.dirname(current_dir)
-        self.log_file = os.path.join(trial_directory() or project_root, "logs", "early_stop_losses.csv")
+        self.log_file = os.path.join(experiment_directory() or project_root, "logs", "early_stop_losses.csv")
         
         if self.ctx.is_on_guest:
             os.makedirs(os.path.dirname(self.log_file), exist_ok=True)

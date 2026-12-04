@@ -26,7 +26,8 @@ from config_args import args
 from lib.fedmssa_trainer import train_fedmssa_centralized_sim, train_fedmssa_standalone
 from lib.utils import init_seed
 import paradigm_results as _paradigm_results
-from lib.wape import sum_abs, client_mean_wape, pooled_wape
+from lib.benchmark_results import paradigm_sample_metrics
+from lib.wape import sum_abs, client_mean_wape, wape_percent
 
 
 _FALLBACK_RUN_ID = os.environ.get("BENCHMARK_RUN_ID") or os.environ.get("FCGCN_RUN_ID") or time.strftime("%Y%m%d_%H%M%S")
@@ -59,25 +60,7 @@ def row_sample_metrics(row):
     if callable(fn):
         return fn(row)
 
-    total_elements = _to_int_result(row.get("elements"))
-    total_abs = _to_float_result(row.get("abs_error_sum"))
-    total_sq = _to_float_result(row.get("sq_error_sum"))
-    if total_elements <= 0:
-        return {
-            "sample_mae": row.get("mae", ""),
-            "sample_mse": row.get("mse", ""),
-            "sample_rmse": row.get("rmse", ""),
-            "sample_wape": pooled_wape([row], numerator_key="wape_numerator", target_key="abs_target_sum"),
-            "sample_elements": "",
-        }
-    sample_mse = total_sq / max(total_elements, 1)
-    return {
-        "sample_mae": round(total_abs / max(total_elements, 1), 4),
-        "sample_mse": round(sample_mse, 4),
-        "sample_rmse": round(sample_mse ** 0.5, 4),
-        "sample_wape": pooled_wape([row], numerator_key="wape_numerator", target_key="abs_target_sum"),
-        "sample_elements": total_elements,
-    }
+    return paradigm_sample_metrics([row])
 
 
 def write_raw_result(paradigm, row):
@@ -144,18 +127,6 @@ def write_summary_results(paradigm, raw_rows):
     return summary_rows
 
 
-def _to_float_result(value, default=0.0):
-    if value in ("", None):
-        return default
-    return float(value)
-
-
-def _to_int_result(value, default=0):
-    if value in ("", None):
-        return default
-    return int(float(value))
-
-
 _FALLBACK_RESULT_FIELDNAMES = [
     "run_id",
     "section",
@@ -216,23 +187,7 @@ def _fallback_write_rows(path, rows):
 
 
 def _fallback_sample_level_metrics(rows):
-    total_elements = sum(_to_int_result(r.get("elements")) for r in rows)
-    total_abs = sum(_to_float_result(r.get("abs_error_sum")) for r in rows)
-    total_sq = sum(_to_float_result(r.get("sq_error_sum")) for r in rows)
-
-    if total_elements == 0:
-        total_elements = len(rows)
-        total_abs = sum(float(r["mae"]) for r in rows)
-        total_sq = sum(float(r["mse"]) for r in rows)
-
-    sample_mse = total_sq / max(total_elements, 1)
-    return {
-        "sample_mae": round(total_abs / max(total_elements, 1), 4),
-        "sample_mse": round(sample_mse, 4),
-        "sample_rmse": round(sample_mse ** 0.5, 4),
-        "sample_wape": pooled_wape(rows, numerator_key="wape_numerator", target_key="abs_target_sum"),
-        "sample_elements": total_elements,
-    }
+    return paradigm_sample_metrics(rows)
 
 
 TOTAL_NODES_MAP = {
@@ -1523,8 +1478,12 @@ def _stfam_upper_load_parts(device):
         x_test, y_test = unified_dataset_to_stfam_xy(test_set_raw, args.t_in, args.t_out)
 
         train_data = load_stfam_client_dataset(x_train, y_train, edge_index, max_local_nodes, device)
-        val_data = load_stfam_client_dataset(x_val, y_val, edge_index, max_local_nodes, device)
-        test_data = load_stfam_client_dataset(x_test, y_test, edge_index, max_local_nodes, device)
+        val_data = load_stfam_client_dataset(
+            x_val, y_val, edge_index, max_local_nodes, device, train_U=train_data.U
+        )
+        test_data = load_stfam_client_dataset(
+            x_test, y_test, edge_index, max_local_nodes, device, train_U=train_data.U
+        )
         train_loaders.append(DataLoader(train_data, batch_size=args.batch_size, shuffle=True))
         val_loaders.append(DataLoader(val_data, batch_size=args.batch_size, shuffle=False))
         test_loaders.append(DataLoader(test_data, batch_size=args.batch_size, shuffle=False))
@@ -1654,20 +1613,24 @@ def _stfam_upper_aggregate_local_extractors(models, delta_norms, clusters, previ
     return global_state, threshold, len(uploaded), len(skipped)
 
 
-def _stfam_upper_normalized_mae(models, val_loaders, semantic_contexts, device):
-    for model in models:
-        model.eval()
-    total_abs = 0.0
-    total_elements = 0
+def _stfam_upper_client_mae(models, val_loaders, scalers, semantic_contexts, device):
+    client_maes = []
     with torch.no_grad():
-        for model, loader, (v_d, p_embed) in zip(models, val_loaders, semantic_contexts):
+        for model, loader, scaler, (v_d, p_embed) in zip(models, val_loaders, scalers, semantic_contexts):
+            model.eval()
+            num_real_nodes = loader.dataset.num_real_nodes
+            total_abs = 0.0
+            total_elements = 0
             for tr, u, y in loader:
                 tr, u, y = tr.to(device), u.to(device), y.to(device)
                 pred, _, _ = model(tr, u, v_d, p_embed)
                 pred, y = align_pred_and_target(pred, y)
-                total_abs += torch.abs(pred - y).sum().item()
-                total_elements += y.numel()
-    return total_abs / max(total_elements, 1)
+                pred_real = scaler.inverse_transform(pred[:, :num_real_nodes])
+                y_real = scaler.inverse_transform(y[:, :num_real_nodes])
+                total_abs += torch.abs(pred_real - y_real).sum().item()
+                total_elements += y_real.numel()
+            client_maes.append(total_abs / max(total_elements, 1))
+    return float(np.mean(client_maes))
 
 
 def _stfam_upper_test_metrics(models, test_loaders, scalers, semantic_contexts, device):
@@ -1686,16 +1649,18 @@ def _stfam_upper_test_metrics(models, test_loaders, scalers, semantic_contexts, 
             client_abs = 0.0
             client_sq = 0.0
             client_elements = 0
+            client_abs_target_sum = 0.0
             y_sum = 0.0
             pred_sum = 0.0
             y_sq_sum = 0.0
             pred_sq_sum = 0.0
+            num_real_nodes = loader.dataset.num_real_nodes
             for tr, u, y in loader:
                 tr, u, y = tr.to(device), u.to(device), y.to(device)
                 pred, _, _ = model(tr, u, v_d, p_embed)
                 pred, y = align_pred_and_target(pred, y)
-                y_real = scaler.inverse_transform(y).detach().cpu().numpy()
-                pred_real = scaler.inverse_transform(pred).detach().cpu().numpy()
+                y_real = scaler.inverse_transform(y[:, :num_real_nodes]).detach().cpu().numpy()
+                pred_real = scaler.inverse_transform(pred[:, :num_real_nodes]).detach().cpu().numpy()
                 diff = pred_real - y_real
                 abs_sum = np.abs(diff).sum()
                 sq_sum = np.square(diff).sum()
@@ -1709,9 +1674,10 @@ def _stfam_upper_test_metrics(models, test_loaders, scalers, semantic_contexts, 
                 pred_sum += pred_real.sum()
                 y_sq_sum += np.square(y_real).sum()
                 pred_sq_sum += np.square(pred_real).sum()
-                total_wape += sum_abs(diff) * 100.0
-                total_abs_target_sum += sum_abs(y_real)
+                client_abs_target_sum += sum_abs(y_real)
             if client_elements:
+                total_wape += client_abs * 100.0
+                total_abs_target_sum += client_abs_target_sum
                 y_mean = y_sum / client_elements
                 pred_mean = pred_sum / client_elements
                 y_var = max(y_sq_sum / client_elements - y_mean * y_mean, 0.0)
@@ -1720,7 +1686,9 @@ def _stfam_upper_test_metrics(models, test_loaders, scalers, semantic_contexts, 
                     {
                         "client": client_idx,
                         "mae": client_abs / client_elements,
+                        "mse": client_sq / client_elements,
                         "rmse": math.sqrt(client_sq / client_elements),
+                        "wape": wape_percent(client_abs, client_abs_target_sum),
                         "y_mean": y_mean,
                         "pred_mean": pred_mean,
                         "y_std": math.sqrt(y_var),
@@ -1728,12 +1696,18 @@ def _stfam_upper_test_metrics(models, test_loaders, scalers, semantic_contexts, 
                     }
                 )
 
-    mse = total_sq / max(total_elements, 1)
+    if len(client_summaries) != len(models) or not client_summaries:
+        raise RuntimeError("STFAM centralized test is missing one or more client scores")
+    client_wape = client_mean_wape(client_summaries)
     metrics = {
-        "mae": round(float(total_abs / max(total_elements, 1)), 4),
-        "mse": round(float(mse), 4),
-        "rmse": round(float(math.sqrt(mse)), 4),
-        "wape": round(float(total_wape / total_abs_target_sum), 4) if total_abs_target_sum else float("nan"),
+        **{
+            key: round(float(np.mean([summary[key] for summary in client_summaries])), 4)
+            for key in ("mae", "mse", "rmse")
+        },
+        "wape": float("nan") if client_wape == "N/A" else client_wape,
+        "elements": total_elements,
+        "abs_error_sum": float(total_abs),
+        "sq_error_sum": float(total_sq),
         "wape_numerator": float(total_wape),
         "abs_target_sum": float(total_abs_target_sum),
     }
@@ -1747,8 +1721,8 @@ def _stfam_upper_test_metrics(models, test_loaders, scalers, semantic_contexts, 
         )
     print(
         f"[STFAM centralized-upper][test overall] "
-        f"MAE={metrics['mae']:.4f} MSE={metrics['mse']:.4f} "
-        f"RMSE={metrics['rmse']:.4f} WAPE={metrics['wape']:.4f}",
+        f"Client_MAE={metrics['mae']:.4f} Client_RMSE={metrics['rmse']:.4f} "
+        f"Client_WAPE={metrics['wape']:.4f} Sample_MAE={total_abs / total_elements:.4f}",
         flush=True,
     )
     return metrics
@@ -1791,7 +1765,10 @@ def train_stfam_centralized_upper(setting, opts):
                     break
                 tr, u, y = tr.to(device), u.to(device), y.to(device)
                 optimizer.zero_grad()
-                loss = model.compute_loss(tr, u, y, v_d, p_embed, alpha=recon_alpha, beta=recon_beta)
+                loss = model.compute_loss(
+                    tr, u, y, v_d, p_embed, alpha=recon_alpha, beta=recon_beta,
+                    num_real_nodes=loader.dataset.num_real_nodes,
+                )
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
                 optimizer.step()
@@ -1803,7 +1780,7 @@ def train_stfam_centralized_upper(setting, opts):
         previous_global_state, threshold, uploaded_count, skipped_count = _stfam_upper_aggregate_local_extractors(
             models, delta_norms, clusters, previous_global_state
         )
-        val_mae = _stfam_upper_normalized_mae(models, val_loaders, semantic_contexts, device)
+        val_mae = _stfam_upper_client_mae(models, val_loaders, scalers, semantic_contexts, device)
         if val_mae < best_val - opts.min_delta:
             best_val = val_mae
             best_states = [copy.deepcopy(model.state_dict()) for model in models]
@@ -1813,7 +1790,7 @@ def train_stfam_centralized_upper(setting, opts):
             if patience_count >= opts.patience:
                 print(
                     f"[STFAM centralized-upper] Epoch {epoch} | Train Loss(Norm): "
-                    f"{float(np.mean(train_losses)):.4f} | Val MAE(Norm): {val_mae:.4f} "
+                    f"{float(np.mean(train_losses)):.4f} | Val Client_MAE(Raw): {val_mae:.4f} "
                     f"| threshold={threshold:.4f} uploaded={uploaded_count} skipped={skipped_count} "
                     f"| best={best_val:.4f} | patience={patience_count}/{opts.patience} | early_stop=True",
                     flush=True,
@@ -1821,7 +1798,7 @@ def train_stfam_centralized_upper(setting, opts):
                 break
         print(
             f"[STFAM centralized-upper] Epoch {epoch} | Train Loss(Norm): "
-            f"{float(np.mean(train_losses)):.4f} | Val MAE(Norm): {val_mae:.4f} "
+            f"{float(np.mean(train_losses)):.4f} | Val Client_MAE(Raw): {val_mae:.4f} "
             f"| threshold={threshold:.4f} uploaded={uploaded_count} skipped={skipped_count} "
             f"| best={best_val:.4f} | patience={patience_count}/{opts.patience}",
             flush=True,

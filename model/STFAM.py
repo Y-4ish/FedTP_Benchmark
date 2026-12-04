@@ -176,12 +176,12 @@ class STFAM_Client_Model(nn.Module):
         out = out.permute(0, 2, 1, 3).contiguous()
         return out, Tr_recon, U_recon
 
-    def compute_loss(self, Tr, U, y, V_D, P_embed, alpha=0.1, beta=0.1):
+    def compute_loss(self, Tr, U, y, V_D, P_embed, alpha=0.1, beta=0.1, *, num_real_nodes=None):
         y_pred, Tr_recon, U_recon = self.forward(Tr, U, V_D, P_embed)
         if y_pred.shape != y.shape:
             y_pred = y_pred.view_as(y)
             
-        loss_pred = self.loss_fn(y_pred, y)
+        loss_pred = self.loss_fn(y_pred[:, :num_real_nodes], y[:, :num_real_nodes])
         loss_recon_Tr = self.loss_fn(Tr_recon, Tr)
         loss_recon_U = self.loss_fn(U_recon, U)
         return loss_pred + alpha * loss_recon_Tr + beta * loss_recon_U

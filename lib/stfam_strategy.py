@@ -261,6 +261,7 @@ def train_stfam(ctx, model, optimizer, train_loader, val_loader, test_loader, lo
 
     if not is_server:
         actual_epochs = 0
+        num_real_nodes = train_loader.dataset.num_real_nodes
         heartbeat_every = max(0, int(getattr(args, "stfam_heartbeat_batches", 50)))
 
     try:
@@ -294,7 +295,9 @@ def train_stfam(ctx, model, optimizer, train_loader, val_loader, test_loader, lo
                         ctx, args, f"stfam_prediction_{epoch}_{batch_count}",
                         prediction=monitor_pred, model_state_dict=model.state_dict(),
                     )
-                    loss = model.compute_loss(Tr, U, y, args.V_D, args.P_embed) 
+                    loss = model.compute_loss(
+                        Tr, U, y, args.V_D, args.P_embed, num_real_nodes=num_real_nodes
+                    )
                     loss.backward()
                     optimizer.step()
                     epoch_loss += loss.item()  
@@ -370,9 +373,7 @@ def train_stfam(ctx, model, optimizer, train_loader, val_loader, test_loader, lo
                         pred, _, _ = model(Tr_val, U_val, args.V_D, args.P_embed)
                         if pred.shape != y_val.shape: pred = pred.reshape_as(y_val)
 
-                        if getattr(args, "benchmark_lr_value", None) is not None:
-                            num_nodes = len(args.nodes_per[ctx.rank])
-                            y_val, pred = y_val[:, :num_nodes], pred[:, :num_nodes]
+                        y_val, pred = y_val[:, :num_real_nodes], pred[:, :num_real_nodes]
                         total_elements += y_val.numel()
                         y_cpu = y_val.cpu().numpy()
                         pred_cpu = pred.cpu().numpy()
@@ -495,9 +496,7 @@ def train_stfam(ctx, model, optimizer, train_loader, val_loader, test_loader, lo
                 pred, _, _ = model(Tr_test, U_test, args.V_D, args.P_embed)
                 if pred.shape != y_test.shape: pred = pred.reshape_as(y_test)
 
-                if getattr(args, "benchmark_lr_value", None) is not None:
-                    num_nodes = len(args.nodes_per[ctx.rank])
-                    y_test, pred = y_test[:, :num_nodes], pred[:, :num_nodes]
+                y_test, pred = y_test[:, :num_real_nodes], pred[:, :num_real_nodes]
                 y_real = scaler.inverse_transform(y_test).cpu().numpy()
                 pred_real = scaler.inverse_transform(pred).cpu().numpy()
                 if y_real.ndim == 3:

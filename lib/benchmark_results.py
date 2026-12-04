@@ -67,6 +67,18 @@ def sample_metrics_from_rows(rows):
     return result
 
 
+def paradigm_sample_metrics(rows):
+    """Use the federated completeness rules for Local and Global CSVs."""
+    stats = [{
+        "Acc_Elements": row.get("elements"),
+        "Acc_AbsErrorSum": row.get("abs_error_sum"),
+        "Acc_SqErrorSum": row.get("sq_error_sum"),
+        "Acc_WAPENumerator": row.get("wape_numerator"),
+        "Acc_AbsTargetSum": row.get("abs_target_sum"),
+    } for row in rows]
+    return {key.lower(): value for key, value in sample_metrics_from_rows(stats).items()}
+
+
 def write_benchmark_sample_summary(raw_path):
     raw_path = Path(raw_path)
     if not raw_path.is_file():

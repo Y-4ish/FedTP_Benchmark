@@ -30,7 +30,7 @@ file_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 print(file_dir)
 sys.path.append(file_dir)
 from lib.gradient_clipping import enable_p90_gradient_clipping
-from lib.lr_trials import record_validation, trial_directory, validation_trial
+from lib.lr_trials import experiment_directory, record_validation, validation_trial
 from lib.utils import raw_absolute_error_sum
 from lib.benchmark_results import sample_metrics_from_rows, write_benchmark_sample_summary
 from lib.utils import init_seed
@@ -369,9 +369,9 @@ def log_experiment_results(
     current_dir = os.path.dirname(os.path.abspath(__file__))
     project_root = os.path.dirname(current_dir)
     model_log_dir = getattr(args, 'privacy_result_dir', '') or _federated_result_dir(project_root, model_name, args.t_out)
-    os.makedirs(model_log_dir, exist_ok=True)
     if validation_trial():
         return
+    os.makedirs(model_log_dir, exist_ok=True)
     file_path = os.path.join(model_log_dir, "benchmark_results_wape_acc_eff.csv")
     fieldnames = [
         'Model', 'Dataset_Client', 'Feature', 'Best_Epoch',
@@ -405,48 +405,43 @@ def log_experiment_results(
             expected_client_ids = range(int(args.num_clients))
     roster = ",".join(str(index) for index in sorted(set(expected_client_ids)))
 
-    try:
-        with _InterProcessFileLock(file_path):
-            file_exists = os.path.isfile(file_path)
-            existing_rows = []
-            if file_exists:
-                with open(file_path, newline='', encoding='utf-8') as f:
-                    reader = csv.DictReader(f)
-                    if reader.fieldnames and reader.fieldnames != fieldnames:
-                        existing_rows = list(reader)
-                        file_exists = False
+    with _InterProcessFileLock(file_path):
+        file_exists = os.path.isfile(file_path)
+        existing_rows = []
+        if file_exists:
+            with open(file_path, newline='', encoding='utf-8') as f:
+                reader = csv.DictReader(f)
+                if reader.fieldnames and reader.fieldnames != fieldnames:
+                    existing_rows = list(reader)
+                    file_exists = False
 
-            mode = 'a' if file_exists else 'w'
-            with open(file_path, mode=mode, newline='', encoding='utf-8') as f:
-                writer = csv.writer(f)
-                if not file_exists:
-                    writer.writerow(fieldnames)
-                    for old_row in existing_rows:
-                        writer.writerow([old_row.get(name, "") for name in fieldnames])
+        mode = 'a' if file_exists else 'w'
+        with open(file_path, mode=mode, newline='', encoding='utf-8') as f:
+            writer = csv.writer(f)
+            if not file_exists:
+                writer.writerow(fieldnames)
+                for old_row in existing_rows:
+                    writer.writerow([old_row.get(name, "") for name in fieldnames])
 
-                writer.writerow([
-                    model_name, dataset_client, feature_type, best_epoch,
-                    acc_mae, acc_mse, acc_rmse, acc_wape,
-                    acc_mae, acc_mse, acc_rmse, acc_wape,
-                    acc_elements, acc_abs_error_sum, acc_sq_error_sum, acc_wape_numerator, acc_abs_target_sum,
-                    sample_metrics["Sample_MAE"], sample_metrics["Sample_MSE"], sample_metrics["Sample_RMSE"],
-                    sample_metrics["Sample_WAPE"], sample_metrics["Sample_Elements"],
-                    eff_train_time, eff_val_time, eff_test_time, eff_comm_size_mb, eff_train_round, eff_flops,
-                    kwargs.get('protection', getattr(args, 'protection', 'plain')),
-                    kwargs.get('dp_sigma', getattr(args, 'dp_sigma', '')),
-                    kwargs.get('dp_clip_norm', getattr(args, 'dp_clip_norm', '')),
-                    kwargs.get('he_backend', getattr(args, 'he_backend', '')),
-                    he_init_comm_mb, he_train_comm_mb, he_val_comm_mb,
-                    he_test_comm_mb, he_total_comm_mb,
-                    _benchmark_run_id(), roster
-                ])
+            writer.writerow([
+                model_name, dataset_client, feature_type, best_epoch,
+                acc_mae, acc_mse, acc_rmse, acc_wape,
+                acc_mae, acc_mse, acc_rmse, acc_wape,
+                acc_elements, acc_abs_error_sum, acc_sq_error_sum, acc_wape_numerator, acc_abs_target_sum,
+                sample_metrics["Sample_MAE"], sample_metrics["Sample_MSE"], sample_metrics["Sample_RMSE"],
+                sample_metrics["Sample_WAPE"], sample_metrics["Sample_Elements"],
+                eff_train_time, eff_val_time, eff_test_time, eff_comm_size_mb, eff_train_round, eff_flops,
+                kwargs.get('protection', getattr(args, 'protection', 'plain')),
+                kwargs.get('dp_sigma', getattr(args, 'dp_sigma', '')),
+                kwargs.get('dp_clip_norm', getattr(args, 'dp_clip_norm', '')),
+                kwargs.get('he_backend', getattr(args, 'he_backend', '')),
+                he_init_comm_mb, he_train_comm_mb, he_val_comm_mb,
+                he_test_comm_mb, he_total_comm_mb,
+                _benchmark_run_id(), roster
+            ])
 
-            write_benchmark_sample_summary(file_path)
-        print(f"CSV result saved to: {file_path}")
-    except Exception as e:
-        if kwargs.get("raise_on_error", False):
-            raise
-        print(f"CSV result write failed: {e}")
+        write_benchmark_sample_summary(file_path)
+    print(f"CSV result saved to: {file_path}")
 
 
 def _restore_best_checkpoint_for_prediction(trainer, model, device, rank=None):
@@ -1621,7 +1616,7 @@ def _get_setting_legacy(ctx: Context, *, full_graph=False):
         )
         train_args = TrainingArguments(
             device_override=args.device,
-            output_dir=os.path.join(trial_directory() or ".", "checkpoints", checkpoint_tag),
+            output_dir=os.path.join(experiment_directory() or ".", "checkpoints", checkpoint_tag),
             lr_scheduler_type="constant" if args.benchmark_fixed_lr else "linear",
             save_total_limit=2,
             num_train_epochs=args.epochs,
@@ -2001,7 +1996,6 @@ def train(ctx: Context,
                 acc_sq_error_sum=acc_sq_error_sum,
                 acc_wape_numerator=acc_wape_numerator,
                 acc_abs_target_sum=acc_abs_target_sum,
-                raise_on_error=stopped_early,
             )
             print(f"🎉 Client {ctx.rank} ({args.model} - {args.feature_type}) 实验完成！")
         elif stopped_early:
@@ -2022,7 +2016,7 @@ def train(ctx: Context,
         #
         #
         #
-        with open('./eval_mae.txt', 'w') as f:
+        with open(os.path.join(experiment_directory() or '.', 'eval_mae.txt'), 'w') as f:
             for num in eval_mae_record:
                 f.write(f"{num:.4f}\n")
         #
@@ -4458,13 +4452,16 @@ def train_stfam_task(ctx):
             x_val, y_val = val_set_raw.tensors[0], val_set_raw.tensors[1]
             x_test, y_test = test_set_raw.tensors[0], test_set_raw.tensors[1]
 
-        def build_loader(x_data, y_data, is_train):
-            stfam_data = load_stfam_client_dataset(x_data, y_data, edge_index, max_local_nodes, args.device)
-            return DataLoader(stfam_data, batch_size=args.batch_size, shuffle=is_train)
-
-        stfam_train_loader = build_loader(x_tra, y_tra, True)
-        stfam_val_loader = build_loader(x_val, y_val, False)
-        stfam_test_loader = build_loader(x_test, y_test, False)
+        train_data = load_stfam_client_dataset(x_tra, y_tra, edge_index, max_local_nodes, args.device)
+        val_data = load_stfam_client_dataset(
+            x_val, y_val, edge_index, max_local_nodes, args.device, train_U=train_data.U
+        )
+        test_data = load_stfam_client_dataset(
+            x_test, y_test, edge_index, max_local_nodes, args.device, train_U=train_data.U
+        )
+        stfam_train_loader = DataLoader(train_data, batch_size=args.batch_size, shuffle=True)
+        stfam_val_loader = DataLoader(val_data, batch_size=args.batch_size, shuffle=False)
+        stfam_test_loader = DataLoader(test_data, batch_size=args.batch_size, shuffle=False)
         
         global_wts = robust_unpack(ctx.arbiter.get("global_cnn_wts"))
         local_g2d = Global_2D_CNN_Autoencoder(1, args.stfam_embed_dim).to(args.device)
@@ -8089,8 +8086,8 @@ def _run_node_clients(ctx):
                                       / args.model / f"in{args.t_in}_out{args.t_out}")
 
     def write_result(node, metrics):
-        if args.model == "CNFGNN":
-            metrics = (*metrics[:4], "", "", "", "", "", *metrics[4:])
+        if validation_trial():
+            return
         (best, mae, rmse, wape, elements, abs_sum, sq_sum, wape_sum, abs_target_sum,
          train_time, val_time, test_time, comm_mb, rounds, flops) = metrics
         import fcntl
@@ -8337,14 +8334,17 @@ def run(ctx: Context):
             train_cnfgnn_task(ctx, args)
         else:
             # 优雅接住 10 个返回值，统一在外部处理 IO
-            (best_epoch, acc_mae, acc_rmse, acc_wape, 
-             eff_train_time, eff_val_time, eff_test_time, 
-             eff_comm_size_mb, actual_epochs, eff_flops, acc_wape_numerator, acc_abs_target_sum) = train_cnfgnn_task(ctx, args)
+            (best_epoch, acc_mae, acc_rmse, acc_wape, acc_elements,
+             acc_abs_error_sum, acc_sq_error_sum, acc_wape_numerator, acc_abs_target_sum,
+             eff_train_time, eff_val_time, eff_test_time,
+             eff_comm_size_mb, actual_epochs, eff_flops) = train_cnfgnn_task(ctx, args)
             
             dataset_client_name = f"{args.dataset_name}_client{ctx.rank}"
             acc_mse = round(acc_rmse ** 2, 4)
             
             log_experiment_results(
+                acc_elements=acc_elements, acc_abs_error_sum=acc_abs_error_sum,
+                acc_sq_error_sum=acc_sq_error_sum,
                 acc_wape_numerator=acc_wape_numerator, acc_abs_target_sum=acc_abs_target_sum,
                 model_name=args.model, 
                 dataset_client=dataset_client_name, 

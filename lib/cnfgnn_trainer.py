@@ -684,12 +684,18 @@ def train_cnfgnn_task(ctx, args):
             acc_mae,
             acc_rmse,
             acc_wape,
+            total_test_elements,
+            float(test_mae),
+            float(test_rmse),
+            test_wape * 100.0,
+            valid_abs_target_sum,
             total_train_time,
             total_val_time / max(actual_epochs, 1),
             eff_test_time,
             eff_comm_size_mb,
             actual_epochs,
-            eff_flops, test_wape * 100.0, valid_abs_target_sum)
+            eff_flops,
+        )
     else:
         if best_server_wts is not None:
             model.server_model.load_state_dict(best_server_wts)

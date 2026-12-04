@@ -65,7 +65,9 @@ Omit `--coarse-only` for the full search. The default grid is
 adds log-spaced candidates around the best coarse result, and confirms the top
 three configurations with three matched seeds. Each setting is selected by its
 validation client-equal MAE in the original units. Choose `--model all` to
-search every model in the benchmark launcher.
+search every model in the benchmark launcher. Add `--node-clients` to search
+one logical client per PeMS sensor using four FATE workers. With this flag,
+`--model all` selects the methods that support node clients.
 
 Each trial has an isolated directory beneath `logs/lr_search/`, with its
 console log and per-round validation scores. The runner saves the candidate

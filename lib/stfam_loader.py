@@ -58,15 +58,15 @@ class STFAM_Client_Dataset(Dataset):
     """
     内存极度优化的自定义 Dataset，按需实时生成转移矩阵
     """
-    def __init__(self, x_tra, y_tra, edge_index, max_local_nodes, device):
+    def __init__(self, x_tra, y_tra, edge_index, max_local_nodes, device, *, train_U=None):
         if isinstance(x_tra, np.ndarray): x_tra = torch.from_numpy(x_tra).float()
         if isinstance(y_tra, np.ndarray): y_tra = torch.from_numpy(y_tra).float()
         
         # 获取输入数据当前的设备（通常是大内存 CPU），强制辅助矩阵对齐到该设备
         data_device = x_tra.device
         
-        B, N_local, T_in, C = x_tra.shape
-        pad_len = max_local_nodes - N_local
+        _, self.num_real_nodes, _, C = x_tra.shape
+        pad_len = max_local_nodes - self.num_real_nodes
         
         if pad_len > 0:
             self.x = F.pad(x_tra, (0, 0, 0, 0, 0, pad_len))
@@ -81,10 +81,11 @@ class STFAM_Client_Dataset(Dataset):
         A_sum[A_sum == 0] = 1.0
         self.A_prob = A_dense / A_sum 
         
-        # 代数降维：此时 x 和 A_prob 必在同一设备，完美运算
-        # [B, N, T, C] -> sum(0, 2) -> [N, C] -> permute -> [C, N]
-        total_flow = self.x.sum(dim=(0, 2)).permute(1, 0) 
-        self.U = total_flow.unsqueeze(-1) * self.A_prob.unsqueeze(0)
+        if train_U is None:
+            total_flow = self.x.sum(dim=(0, 2)).transpose(0, 1)
+            self.U = total_flow.unsqueeze(-1) * self.A_prob.unsqueeze(0)
+        else:
+            self.U = train_U.to(device=data_device, dtype=self.x.dtype)
         dense_tr_dim = max_local_nodes * max_local_nodes * C
         compact_tr_dim = max_local_nodes * C * 2
         print(
@@ -107,8 +108,8 @@ class STFAM_Client_Dataset(Dataset):
         
         return Tr_i, self.U, y_i
 
-def load_stfam_client_dataset(x_tra, y_tra, edge_index, max_local_nodes, device):
+def load_stfam_client_dataset(x_tra, y_tra, edge_index, max_local_nodes, device, *, train_U=None):
     """
     直接返回内存安全、设备对齐的 Custom Dataset
     """
-    return STFAM_Client_Dataset(x_tra, y_tra, edge_index, max_local_nodes, device)
+    return STFAM_Client_Dataset(x_tra, y_tra, edge_index, max_local_nodes, device, train_U=train_U)

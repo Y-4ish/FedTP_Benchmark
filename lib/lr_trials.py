@@ -11,6 +11,10 @@ def trial_directory():
     return os.environ.get("FEDTP_LR_TRIAL_DIR")
 
 
+def experiment_directory():
+    return os.environ.get("FEDTP_LR_RUN_DIR") or trial_directory()
+
+
 def validation_trial():
     return bool(trial_directory())
 

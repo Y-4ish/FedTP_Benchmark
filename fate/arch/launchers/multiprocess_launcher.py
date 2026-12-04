@@ -29,6 +29,7 @@ import uuid
 from argparse import Namespace
 from dataclasses import dataclass, field
 from multiprocessing import Queue, Event
+from queue import Empty
 from typing import List
 
 import rich
@@ -190,11 +191,19 @@ class MultiProcessLauncher:
     def wait(self) -> int:
         logger = logging.getLogger(__name__)
 
-        uncompleted_ranks = set(range(len(self.processes)))
-        client_ranks = set(range(self.world_size)) - self.arbiter_ranks
+        uncompleted_ranks = set(range(self.world_size))
+        client_ranks = uncompleted_ranks - self.arbiter_ranks
         early_stopped_ranks = set()
-        for i in range(len(self.processes)):
-            rank, e, detail = self.output_or_exception_q.get()
+        while uncompleted_ranks:
+            try:
+                rank, e, detail = self.output_or_exception_q.get(timeout=1.0)
+            except Empty:
+                for rank in sorted(uncompleted_ranks):
+                    process = self.processes[rank]
+                    if process.exitcode is not None:
+                        logger.error("rank %s exited with code %s before reporting completion", rank, process.exitcode)
+                        return 1
+                continue
             uncompleted_ranks.remove(rank)
             if e is not None:
                 self._exception_tb[rank] = detail
@@ -202,11 +211,15 @@ class MultiProcessLauncher:
             if detail is True:
                 early_stopped_ranks.add(rank)
             if early_stopped_ranks == client_ranks and uncompleted_ranks and uncompleted_ranks <= self.arbiter_ranks:
+                for arbiter_rank in uncompleted_ranks:
+                    exitcode = self.processes[arbiter_rank].exitcode
+                    if exitcode is not None:
+                        logger.error("arbiter rank %s exited with code %s before FedAvg cleanup", arbiter_rank, exitcode)
+                        return 1
                 logger.info("FedAvg clients saved early-stop results; cleaning up remaining arbiter ranks %s", uncompleted_ranks)
                 return 0
             logger.info(f"rank {rank} exited successfully, waiting for other ranks({uncompleted_ranks}) to exit")
-        else:
-            return 0
+        return 0
 
     def terminate(self):
         self.safe_to_exit.set()

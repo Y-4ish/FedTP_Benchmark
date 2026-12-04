@@ -1,4 +1,5 @@
-from lib.wape import client_mean_wape, pooled_wape
+from lib.benchmark_results import paradigm_sample_metrics
+from lib.wape import client_mean_wape
 import csv
 import os
 import re
@@ -149,61 +150,12 @@ def write_summary_results(paradigm, raw_rows):
     return summary_rows
 
 
-def _to_float(value, default=0.0):
-    if value in ("", None):
-        return default
-    return float(value)
-
-
-def _to_int(value, default=0):
-    if value in ("", None):
-        return default
-    return int(float(value))
-
-
 def _sample_level_metrics(rows):
-    """Aggregate full-run metrics from sufficient statistics."""
-    total_elements = sum(_to_int(r.get("elements")) for r in rows)
-    total_abs = sum(_to_float(r.get("abs_error_sum")) for r in rows)
-    total_sq = sum(_to_float(r.get("sq_error_sum")) for r in rows)
-
-    if total_elements == 0:
-        total_elements = len(rows)
-        total_abs = sum(float(r["mae"]) for r in rows)
-        total_sq = sum(float(r["mse"]) for r in rows)
-
-    sample_mse = total_sq / max(total_elements, 1)
-    return {
-        "sample_mae": round(total_abs / max(total_elements, 1), 4),
-        "sample_mse": round(sample_mse, 4),
-        "sample_rmse": round(sample_mse ** 0.5, 4),
-        "sample_wape": pooled_wape(rows, numerator_key="wape_numerator", target_key="abs_target_sum"),
-        "sample_elements": total_elements,
-    }
+    return paradigm_sample_metrics(rows)
 
 
 def row_sample_metrics(row):
-    total_elements = _to_int(row.get("elements"))
-    total_abs = _to_float(row.get("abs_error_sum"))
-    total_sq = _to_float(row.get("sq_error_sum"))
-
-    if total_elements <= 0:
-        return {
-            "sample_mae": row.get("mae", ""),
-            "sample_mse": row.get("mse", ""),
-            "sample_rmse": row.get("rmse", ""),
-            "sample_wape": pooled_wape([row], numerator_key="wape_numerator", target_key="abs_target_sum"),
-            "sample_elements": "",
-        }
-
-    sample_mse = total_sq / max(total_elements, 1)
-    return {
-        "sample_mae": round(total_abs / max(total_elements, 1), 4),
-        "sample_mse": round(sample_mse, 4),
-        "sample_rmse": round(sample_mse ** 0.5, 4),
-        "sample_wape": pooled_wape([row], numerator_key="wape_numerator", target_key="abs_target_sum"),
-        "sample_elements": total_elements,
-    }
+    return paradigm_sample_metrics([row])
 
 
 def _group_by_method(rows):
