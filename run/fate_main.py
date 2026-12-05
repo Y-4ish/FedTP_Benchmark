@@ -5,6 +5,7 @@ import sys
 import math
 import copy
 import signal
+import fcntl
 from pathlib import Path
 # Do not force CUDA_VISIBLE_DEVICES here. Device selection is controlled by
 # the caller through CUDA_VISIBLE_DEVICES and/or --device.
@@ -284,28 +285,28 @@ class _InterProcessFileLock:
         self.fd = None
 
     def __enter__(self):
-        start = time.time()
-        while True:
-            try:
-                self.fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
-                os.write(self.fd, str(os.getpid()).encode("utf-8", errors="ignore"))
-                return self
-            except FileExistsError:
-                if time.time() - start >= self.timeout:
-                    raise TimeoutError(f"Timed out waiting for CSV lock: {self.lock_path}")
-                time.sleep(self.poll_interval)
+        # Keep the lock file so all writers always lock the same inode.
+        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+        deadline = time.monotonic() + self.timeout
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"Timed out waiting for CSV lock: {self.lock_path}") from None
+                    time.sleep(min(self.poll_interval, remaining))
+                else:
+                    self.fd = fd
+                    return self
+        except BaseException:
+            os.close(fd)
+            raise
 
     def __exit__(self, exc_type, exc, tb):
-        try:
-            if self.fd is not None:
-                os.close(self.fd)
-        finally:
-            self.fd = None
-            try:
-                os.remove(self.lock_path)
-            except FileNotFoundError:
-                pass
-
+        os.close(self.fd)
+        self.fd = None
 
 
 def log_experiment_results(
@@ -8090,7 +8091,6 @@ def _run_node_clients(ctx):
             return
         (best, mae, rmse, wape, elements, abs_sum, sq_sum, wape_sum, abs_target_sum,
          train_time, val_time, test_time, comm_mb, rounds, flops) = metrics
-        import fcntl
         output = Path(args.privacy_result_dir)
         output.mkdir(parents=True, exist_ok=True)
         with (output / ".results.lock").open("a") as lock:
