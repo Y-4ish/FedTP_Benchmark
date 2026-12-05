@@ -51,6 +51,19 @@ The launcher uses a batch size of 64, 12 input steps, 3 forecast steps, 1000 rou
 Federated logs are written beneath `logs/benchmark/in12_out3/`. New prediction results use `benchmark_results_wape_acc_eff.csv` and the corresponding summary CSV. `Client_WAPE` averages client WAPEs equally. `Sample_WAPE` pools absolute errors and absolute target magnitudes across clients. Zero targets are included in absolute error, and WAPE is reported as `N/A` when the total absolute target magnitude is zero.
 
 
+## FedSTN checkpoints
+
+Each run saves its client checkpoints under a separate run directory. The
+default parent is `checkpoints/FedSTN/<dataset>/<feature>/seed<seed>`; use
+`--fedstn_checkpoint_dir` to choose another parent. The training log prints the
+full path when saving each checkpoint.
+
+To warm-start from a specific run, pass `--fedstn_resume` together with
+`--fedstn_resume_dir` pointing to the directory containing `client0_best.pt` and
+the other client files. New checkpoints are written to a separate run
+directory. For existing commands, `--fedstn_resume` with `--fedstn_checkpoint_dir`
+alone also accepts a source directory with client files directly inside it.
+
 ## Optional learning-rate search
 
 Start with a small validation-only run:

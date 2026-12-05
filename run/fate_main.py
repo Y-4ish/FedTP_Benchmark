@@ -7,6 +7,7 @@ import copy
 import signal
 import fcntl
 from pathlib import Path
+from uuid import uuid4
 # Do not force CUDA_VISIBLE_DEVICES here. Device selection is controlled by
 # the caller through CUDA_VISIBLE_DEVICES and/or --device.
 
@@ -7530,15 +7531,13 @@ def train_fedstn(ctx):
             str(args.feature_type),
             f"seed{args.seed}",
         )
-        os.makedirs(ckpt_dir, exist_ok=True)
-        return ckpt_dir
-
-    def _fedstn_checkpoint_path(rank):
-        return os.path.join(_fedstn_checkpoint_dir(), f"client{rank}_best.pt")
+        return Path(ckpt_dir).expanduser() / f"run-{os.environ['FEDTP_FEDSTN_CHECKPOINT_ID']}"
 
     def _save_fedstn_checkpoint(model, epoch, global_val_mae, local_val_mae):
-        ckpt_path = _fedstn_checkpoint_path(ctx.rank)
-        tmp_path = ckpt_path + ".tmp"
+        checkpoint_dir = _fedstn_checkpoint_dir()
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        ckpt_path = checkpoint_dir / f"client{ctx.rank}_best.pt"
+        tmp_path = ckpt_path.with_suffix(".pt.tmp")
         payload = {
             "model_state": {k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()},
             "epoch": int(epoch),
@@ -7548,6 +7547,9 @@ def train_fedstn(ctx):
             "feature_type": args.feature_type,
             "seed": int(args.seed),
             "rank": int(ctx.rank),
+            "num_clients": int(args.num_clients),
+            "nodes": list(args.nodes_per[ctx.rank]),
+            "run_id": _benchmark_run_id(),
         }
         torch.save(payload, tmp_path)
         os.replace(tmp_path, ckpt_path)
@@ -7556,13 +7558,23 @@ def train_fedstn(ctx):
     def _try_resume_fedstn_checkpoint(model):
         if not getattr(args, "fedstn_resume", False):
             return None
-        ckpt_path = _fedstn_checkpoint_path(ctx.rank)
-        if not os.path.exists(ckpt_path):
-            print(f"Rank {ctx.rank}: [FedSTN checkpoint] resume requested but not found: {ckpt_path}")
-            return None
+        source = args.fedstn_resume_dir or args.fedstn_checkpoint_dir
+        ckpt_path = Path(source).expanduser() / f"client{ctx.rank}_best.pt"
+        if not ckpt_path.is_file():
+            raise FileNotFoundError(f"FedSTN resume checkpoint was not found: {ckpt_path}")
         checkpoint = torch.load(ckpt_path, map_location=args.device)
+        expected = {
+            "dataset_name": args.dataset_name,
+            "feature_type": args.feature_type,
+            "rank": ctx.rank,
+            "num_clients": args.num_clients,
+            "nodes": list(args.nodes_per[ctx.rank]),
+        }
+        for key, value in expected.items():
+            if key in checkpoint and checkpoint[key] != value:
+                raise ValueError(f"FedSTN checkpoint {ckpt_path}: {key} does not match this run")
         state = checkpoint.get("model_state", checkpoint)
-        model.load_state_dict(state, strict=False)
+        model.load_state_dict(state)
         print(
             f"Rank {ctx.rank}: [FedSTN checkpoint] resumed {ckpt_path} "
             f"(epoch={checkpoint.get('epoch', 'unknown')}, global_val_mae={checkpoint.get('global_val_mae', 'unknown')})"
@@ -8974,8 +8986,9 @@ def run(ctx: Context):
         train(ctx, *setting)
 
 if __name__ == "__main__":
-    # Set the ID before spawning so every FATE worker inherits it.
+    # Set the IDs before spawning so all FATE workers share the same paths.
     _benchmark_run_id()
+    os.environ["FEDTP_FEDSTN_CHECKPOINT_ID"] = uuid4().hex
     if args.benchmark_fixed_lr:
         args.lr = args.benchmark_lr_value if args.benchmark_lr_value is not None else 0.01
         args.stfam_lstm_lr = 0.01

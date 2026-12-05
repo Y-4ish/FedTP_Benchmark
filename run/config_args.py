@@ -205,9 +205,11 @@ parser.add_argument('--trainer_mode', type=str, default='fedavg',
                     help='Trainer backend mode for federated training experiments')
 
 parser.add_argument('--fedstn_checkpoint_dir', type=str, default='',
-                    help='FedSTN: directory for client best-checkpoint files. Defaults to checkpoints/FedSTN/<dataset>/<feature>/seed<seed>.')
+                    help='FedSTN: parent directory for per-run checkpoint directories.')
 parser.add_argument('--fedstn_resume', action='store_true', default=False,
-                    help='FedSTN: warm-start each client from its saved best checkpoint when available.')
+                    help='FedSTN: warm-start clients from an explicitly selected checkpoint directory.')
+parser.add_argument('--fedstn_resume_dir', type=str, default='',
+                    help='FedSTN: source directory containing client best-checkpoint files.')
 
 parser.add_argument('--ufcl_ablation',
                     type=str,
@@ -671,6 +673,10 @@ parser.add_argument('--sedlr_bayes_reopt_every',
 
 
 args, _ = parser.parse_known_args()
+if args.fedstn_resume_dir and not args.fedstn_resume:
+    parser.error("--fedstn_resume_dir requires --fedstn_resume")
+if args.fedstn_resume and not (args.fedstn_resume_dir or args.fedstn_checkpoint_dir):
+    parser.error("--fedstn_resume requires --fedstn_resume_dir (or --fedstn_checkpoint_dir for older checkpoints)")
 if args.benchmark_lr_value is not None:
     import math
 
